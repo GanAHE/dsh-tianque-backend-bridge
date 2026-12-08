@@ -73,7 +73,13 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics'
+
+/** 诊断导出：可直接保存成文件的 JSON 文本。 */
+export interface ControlDiagnosticsResult {
+  filename: string
+  json: string
+}
 
 export interface ControlPrebindArgs {
   dshSessionId: string
@@ -111,6 +117,7 @@ export type ControlResponseData =
   | ControlSessionList
   | ControlDeleteResult
   | ControlPrebindResult
+  | ControlDiagnosticsResult
 
 export interface ControlResponse {
   id: string

@@ -1,6 +1,6 @@
 {
   "name": "dsh-tianque-backend-bridge",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Bridge DeepSeek Harness sessions to fixed external backends such as Oh My Pi and OpenCode while keeping the native DSH UI.",
   "license": "MIT",
   "author": "GanAHE",
@@ -36,18 +36,19 @@
   "files": [
     "lib",
     "cordis.patch.yml",
+    "CHANGELOG.md",
     "README.md",
     "README.zh.md",
     "THIRD-PARTY-NOTICES.md",
-    "LICENSES",
-    "docs/DESIGN.md"
+    "third-party-licenses"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build.mjs",
-    "prepack": "npm run build",
+    "build": "tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --external:@deepseek-ai/* --external:@agentclientprotocol/sdk --external:yaml --external:react --external:react-dom --outfile=lib/index.js && esbuild src/client/index.tsx --bundle --platform=browser --format=cjs --target=chrome120 --external:@deepseek-ai/* --external:react --external:react-dom --external:react/jsx-runtime --outfile=.build/client.cjs && node scripts/build-client.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs",
-    "check": "npm run typecheck && npm run build && npm test"
+    "test": "node --experimental-test-isolation=none --test \"test/*.test.mjs\"",
+    "verify": "node scripts/verify-artifacts.mjs",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --external:@deepseek-ai/* --external:@agentclientprotocol/sdk --external:yaml --external:react --external:react-dom --outfile=lib/index.js && esbuild src/client/index.tsx --bundle --platform=browser --format=cjs --target=chrome120 --external:@deepseek-ai/* --external:react --external:react-dom --external:react/jsx-runtime --outfile=.build/client.cjs && node scripts/build-client.mjs && node --experimental-test-isolation=none --test \"test/*.test.mjs\" && node scripts/verify-artifacts.mjs",
+    "prepack": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --external:@deepseek-ai/* --external:@agentclientprotocol/sdk --external:yaml --external:react --external:react-dom --outfile=lib/index.js && esbuild src/client/index.tsx --bundle --platform=browser --format=cjs --target=chrome120 --external:@deepseek-ai/* --external:react --external:react-dom --external:react/jsx-runtime --outfile=.build/client.cjs && node scripts/build-client.mjs && node --experimental-test-isolation=none --test \"test/*.test.mjs\" && node scripts/verify-artifacts.mjs"
   },
   "engines": {
     "node": ">=22",

@@ -456,7 +456,7 @@ export class OmpRpcClient extends EventEmitter {
     this.activePrompt = undefined
     active?.(bridgeTeardownFailure())
     this.proc.stdin?.end()
-    await Promise.race([this.exitPromise, new Promise<void>(resolve => setTimeout(resolve, 3000))])
+    await Promise.race([this.exitPromise, new Promise<void>(resolve => { setTimeout(resolve, 3000).unref() })])
     if (this.proc.exitCode === null) this.proc.kill('SIGTERM')
   }
 }

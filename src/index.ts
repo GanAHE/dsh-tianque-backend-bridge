@@ -15,6 +15,7 @@ import { ControlService } from './host/control.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
+import { buildDiagnostics, readDebugLogTail, recordEvent } from './host/diagnostics.js'
 import { sweepStaleExtensions } from './host/tools/dsh-tool-bridge.js'
 
 export const name = 'tianque-backend-bridge'
@@ -191,6 +192,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
   void sweepStaleExtensions(home('tianque-backend-bridge', 'omp-extensions'))
 
   const notified = new Set<string>()
+  recordEvent('plugin', `loaded version=${pluginVersion()}`)
   ctx.on('agent/disposed', ({ agent }) => notified.delete(String(agent.id)))
   ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
     const dshSessionId = String(agent.id)
@@ -238,7 +240,10 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           command: options.command,
           cwd: options.cwd,
           overlayPath: options.overlayPath === '' ? undefined : options.overlayPath,
-          onStderr: line => ctx.logger.warn(`[omp] ${line}`),
+          onStderr: line => {
+            recordEvent('omp', line)
+            ctx.logger.warn(`[omp] ${line}`)
+          },
         })
       },
     })
@@ -260,7 +265,10 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           id: 'opencode',
           command: resolveOpenCodeCommand(options.command),
           cwd: options.cwd,
-          onStderr: line => ctx.logger.warn(`[opencode] ${line}`),
+          onStderr: line => {
+            recordEvent('opencode', line)
+            ctx.logger.warn(`[opencode] ${line}`)
+          },
           contextWindow: model => {
             const explicit = options.contextWindows?.[model]
             if (explicit !== undefined) return explicit
@@ -343,9 +351,51 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
       ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
     },
+    // 诊断导出：会话执行出问题时，用户可以直接下载这份 JSON 贴进 issue。
+    diagnostics: async () => {
+      const cataloged = await registry.listModels().catch(() => [])
+      return buildDiagnostics({
+        version: pluginVersion(),
+        conflicts,
+        activeSessions: adapter.activeSessionCount(),
+        settings: current(),
+        backends: [
+          { id: 'omp', enabled: current().omp.enabled, command: current().omp.command },
+          { id: 'opencode', enabled: current().opencode.enabled, command: current().opencode.command },
+        ],
+        models: cataloged.map(model => ({
+          backend: model.backend,
+          id: model.id,
+          ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+          ...(model.reasoning === undefined ? {} : { efforts: model.reasoning.efforts.map(effort => effort.id) }),
+        })),
+        sessions: store.list().map(record => ({
+          dshSessionId: record.dshSessionId,
+          backend: record.backend,
+          backendSessionId: record.backendSessionId,
+          ...(record.model === '' ? {} : { model: record.model }),
+          ...(record.thinking === undefined ? {} : { thinking: record.thinking }),
+          ...(record.createdAt === '' ? {} : { createdAt: record.createdAt }),
+        })),
+        debugLogTail: readDebugLogTail(),
+      })
+    },
   })
   await control.start()
   ctx.effect(() => () => control.dispose(), 'tianque-backend-bridge control')
+}
+
+/** 读取插件自身版本（诊断包里要能对上发布的版本）。 */
+let cachedVersion: string | undefined
+function pluginVersion(): string {
+  if (cachedVersion !== undefined) return cachedVersion
+  try {
+    const manifest = JSON.parse(readFileSync(join(findPluginRoot(), 'package.json'), 'utf8')) as { version?: string }
+    cachedVersion = manifest.version ?? 'unknown'
+  } catch {
+    cachedVersion = 'unknown'
+  }
+  return cachedVersion
 }
 
 function resolveOpenCodeCommand(command: string): string {

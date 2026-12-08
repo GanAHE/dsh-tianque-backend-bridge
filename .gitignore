@@ -12,3 +12,4 @@ coverage/
 .DS_Store
 Thumbs.db
 DSH-bridge-问题清单-*.md
+.build/

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
-import type { ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+import type { ControlDiagnosticsResult, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
 
 declare const __PLUGIN_VERSION__: string
 
@@ -262,7 +262,7 @@ function BackendBadge(props: BackendViewProps) {
   const backend = backendIdentity(selection.provider)
   return (
     <span
-      title={`后端：${backend.label} · 路由：${backend.route}${selection.model === undefined ? '' : ` · 模型：${selection.model}`}。首次发送后后端固定；切换请求会被忽略并继续使用已绑定后端，如需切换请新建会话。`}
+      title={`当前后端：${backend.label}${selection.model === undefined ? '' : ` · 模型：${selection.model}`}。首次发送后固定，需要切换请新建会话。`}
       style={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -382,7 +382,7 @@ function wrapModelDirectory(
         ok: false,
         error: {
           code: 'BACKEND_IMMUTABLE',
-          message: `后端在首次发送后固定：本会话已绑定 ${BACKEND_LABELS[locked]}（requested=${selection.provider}/${selection.model}），该请求会被忽略并继续使用已绑定后端。需要切换后端请新建会话。`,
+          message: `本会话已绑定 ${BACKEND_LABELS[locked]}，第一次发送后不能再换后端。需要切换请新建会话。`,
         },
       }
     }
@@ -435,12 +435,8 @@ function BackendSidebarCard(props: BackendViewProps) {
       </div>
       <div style={{ display: 'grid', gap: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary, #666)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span>底层 Agent</span>
+          <span>后端</span>
           <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{backend.label}</span>
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span>路由</span>
-          <code style={{ color: 'var(--dsw-alias-label-primary, #222)', fontSize: 11 }}>{backend.route}</code>
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
           <span>模型</span>
@@ -448,7 +444,7 @@ function BackendSidebarCard(props: BackendViewProps) {
         </div>
       </div>
       <p style={{ margin: 0, padding: '8px 10px', borderRadius: 6, background: 'var(--dsw-alias-button-ghost-active-fill, transparent)', color: 'var(--dsw-alias-label-secondary, inherit)', fontSize: 11, lineHeight: '17px' }}>
-        首次发送后后端固定：切换请求会被忽略并继续使用已绑定后端。需要换底层 Agent 时请新建会话。
+        首次发送后后端固定；需要更换请新建会话。
       </p>
     </div>
   )
@@ -556,10 +552,10 @@ function makeControlPanel(_scope: ConfigFormScope): ControlPanel {
               body,
               signal: controller.signal,
             })
-            if (!res.ok) throw new Error(`控制端点返回 HTTP ${res.status}`)
+            if (!res.ok) throw new Error(`插件服务返回 HTTP ${res.status}`)
             const parsed = await res.json() as ControlResponse
             controlPort = port
-            if (!parsed.ok) throw new Error(parsed.error ?? '控制请求失败')
+            if (!parsed.ok) throw new Error(parsed.error ?? '请求失败')
             return parsed.data as T
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
@@ -572,8 +568,7 @@ function makeControlPanel(_scope: ConfigFormScope): ControlPanel {
           }
         }
         throw new Error(
-          `控制端点不可达（127.0.0.1:${CONTROL_PORT_BASE}~${CONTROL_PORT_BASE + CONTROL_PORT_COUNT - 1}）：`
-          + `插件可能未启用、刚重载或端口被占用。${lastError}`,
+          `无法连接插件服务：请确认插件已启用；刚更新过的话请稍等片刻再试。（${lastError}）`,
         )
       } finally {
         clearTimeout(timer)
@@ -704,19 +699,19 @@ function UpdateCard({ backend, control }: { backend: 'omp' | 'opencode'; control
       </div>
       <div style={{ display: 'grid', gap: 4, fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span>CLI 版本</span>
+          <span>当前版本</span>
           <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.version ?? '—'}</span>
         </div>
         {info?.packageCurrent === undefined ? null : (
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-            <span>包版本</span>
+            <span>已安装版本</span>
             <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info.packageCurrent}</span>
           </div>
         )}
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
           <span>最新版本</span>
           <span style={{ color: 'var(--dsw-alias-label-primary, #222)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            {info?.latest ?? (info?.packageName === undefined ? '未配置更新映射' : '—')}
+            {info?.latest ?? '—'}
             {info?.updateAvailable === true ? (
               <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
             ) : null}
@@ -833,7 +828,7 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
     const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
     const createSession = (cwd?: string): Promise<string> => Promise.race([
       sessions!.create!(cwd === undefined ? undefined : { cwd }),
-      wait(15_000).then(() => { throw new Error('创建会话超时（宿主未返回会话 id）') }),
+      wait(15_000).then(() => { throw new Error('创建会话超时，请重试') }),
     ])
     try {
       const bound = entry.dshSessionId
@@ -847,7 +842,7 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
         }
       }
       if (sessions?.create === undefined || uiWorkspace === undefined) {
-        throw new Error('当前宿主未提供会话创建/导航服务')
+        throw new Error('当前环境不支持该操作')
       }
       console.debug(`[tianque-backend-bridge] openEntry: creating session for ${entry.backendSessionId}`)
       let dshSessionId: string
@@ -1201,6 +1196,7 @@ export function ConfigSection({ panel, control, services }: {
   const [confirm, setConfirm] = useState<ConfirmState>()
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [conflicts, setConflicts] = useState<string[]>([])
+  const [exporting, setExporting] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -1239,6 +1235,28 @@ export function ConfigSection({ panel, control, services }: {
     })
   }
 
+  /** 导出诊断 JSON：用户遇到「会话执行报错」时可以直接下载贴给维护者。 */
+  const exportDiagnostics = async (): Promise<void> => {
+    if (exporting) return
+    setExporting(true)
+    setMessage('')
+    try {
+      const bundle = await control.request<ControlDiagnosticsResult>('diagnostics', undefined, 30_000)
+      const blob = new Blob([bundle.json], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = bundle.filename
+      anchor.click()
+      URL.revokeObjectURL(url)
+      setMessage(`已导出 ${bundle.filename}`)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setExporting(false)
+    }
+  }
+
   const save = async (): Promise<void> => {
     if (settings === undefined) return
     setSaving(true)
@@ -1268,12 +1286,12 @@ export function ConfigSection({ panel, control, services }: {
   return (
     <div style={{ display: 'grid', gap: 8, maxWidth: 760 }}>
       <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 13 }}>
-        v{PLUGIN_VERSION} · 新建会话时选择后端，首次发送后固定（切换请求会被忽略并继续使用已绑定后端）。DSH 原生界面、权限和统计保持不变。
+        新建会话时选择后端，首次发送后固定；DSH 原生界面、权限与统计保持不变。
       </p>
 
       {conflicts.length === 0 ? null : (
         <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
-          检测到路由冲突：{conflicts.join('、')} 已被其他插件接管（可能是 CCGUI），本插件未注册对应的旧会话入口。请禁用冲突插件后重启，旧会话才能由本插件接管。
+          检测到插件冲突：{conflicts.join('、')} 已被其他插件占用。请禁用冲突插件后重启，旧会话才能由本插件接管。
         </div>
       )}
 
@@ -1353,15 +1371,24 @@ export function ConfigSection({ panel, control, services }: {
         {tab === 'general' ? (
           <>
             <section style={sectionStyle}>
-              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>DSH 工具桥</h3>
+              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>诊断</h3>
+              <p style={{ margin: '0 0 8px', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+                遇到会话异常时导出诊断信息：版本、配置（敏感字段已隐藏）、模型档位与会话状态，便于快速定位问题。
+              </p>
+              <div>
+                <button type="button" style={buttonStyle} disabled={exporting} onClick={() => void exportDiagnostics()}>{exporting ? '导出中…' : '导出诊断日志'}</button>
+              </div>
+            </section>
+            <section style={sectionStyle}>
+              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>DSH 工具</h3>
               <label style={labelStyle}>
-                <span><input type="checkbox" checked={settings.tools.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => update({ tools: { ...settings.tools, enabled: event.target.checked } })} /> 向外层 Agent 暴露 DSH 工具</span>
+                <span><input type="checkbox" checked={settings.tools.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => update({ tools: { ...settings.tools, enabled: event.target.checked } })} /> 允许外部后端调用 DSH 工具</span>
               </label>
               <label style={labelStyle}>允许的工具（逗号分隔）
                 <input style={inputStyle} value={settings.tools.allow.join(', ')} onChange={event => update({ tools: { ...settings.tools, allow: event.target.value.split(',').map(item => item.trim()).filter(Boolean) } })} placeholder="skill, read, grep, glob" />
               </label>
               <p style={{ margin: 0, color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
-                OpenCode 走 ACP MCP，OMP 走会话级 extension；工具执行仍受 DSH 权限和 sandbox 约束。
+                开启后，外部后端可以调用上面列出的 DSH 工具；工具执行仍受 DSH 权限与沙箱限制。
               </p>
             </section>
           </>
@@ -1373,18 +1400,20 @@ export function ConfigSection({ panel, control, services }: {
         <span role="status" style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
           {message !== '' ? message : dirty ? '有未保存的修改' : ''}
         </span>
-        <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>保存会一起写入两个后端与通用设置</span>
       </div>
 
-      <details style={footerStyle}>
-        <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>关于与致谢（静态说明，不随保存写入）</summary>
-        <p style={{ margin: '8px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
-          DeepSeek Harness 提供宿主与插件 API，Oh My Pi 与 OpenCode 提供外部后端；dsh-ccgui 的旧会话模型与迁移兼容性、dsh-acp-adapter 与 dsh-pi-agent 的 ACP 接入设计均为重要参考。
-        </p>
-        <p style={{ margin: '6px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
-          与 CCGUI 等插件不共存：CCGUI 的 cli-* 旧会话默认由本插件接管，无需配置；检测到路由冲突时会在配置页顶部提示，请禁用冲突插件后重启，旧会话才能由本插件接管。
-        </p>
-      </details>
+      {/* 静态说明只放在「通用」页，避免每个 Tab 都重复出现；位置仍在保存条下方。 */}
+      {tab === 'general' ? (
+        <details style={footerStyle}>
+          <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>关于与致谢</summary>
+          <p style={{ margin: '8px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+            版本 v{PLUGIN_VERSION}。感谢 DeepSeek Harness、Oh My Pi、OpenCode，以及 dsh-ccgui、dsh-acp-adapter、dsh-pi-agent 等项目提供的参考与兼容支持。
+          </p>
+          <p style={{ margin: '6px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+            与 CCGUI 等插件不共存：检测到冲突时会在顶部提示，禁用冲突插件后重启即可。
+          </p>
+        </details>
+      ) : null}
 
       {confirm === undefined ? null : (
         <ConfirmDialog state={confirm} busy={confirmBusy} onBusy={setConfirmBusy} onClose={() => setConfirm(undefined)} />

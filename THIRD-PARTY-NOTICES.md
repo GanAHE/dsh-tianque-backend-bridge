@@ -1,6 +1,6 @@
 # Third-party notices
 
-This project is distributed under the MIT license; see [LICENSE](LICENSE).
+This project is distributed under the MIT license; see [LICENSE](LICENSE). The license texts in `third-party-licenses/` apply only to the third-party components listed below and do not change the project's own MIT license.
 
 ## Bundled into `lib/index.js`
 
@@ -13,7 +13,7 @@ This project is distributed under the MIT license; see [LICENSE](LICENSE).
 | `hono` | MIT | Yusuke Wada and contributors |
 | `@hono/node-server` | MIT | Yusuke Wada and contributors |
 
-The Apache License 2.0 text is included in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
+The Apache License 2.0 text is included in [third-party-licenses/Apache-2.0.txt](third-party-licenses/Apache-2.0.txt).
 
 ## Runtime dependencies (not bundled)
 

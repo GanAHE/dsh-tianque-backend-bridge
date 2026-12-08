@@ -61,7 +61,7 @@ MVP 明确不做：
 - `agent` 会把多后端配置误局限成单一 Agent。
 - `backend-bridge` 更准确地表达 DSH Native、OMP、OpenCode 的统一接入。
 
-当前 `dsh-tianque-omp` 目录先保留，避免影响已有迁移包和 ccgui 参考资料。
+旧版 OMP 桥接目录先保留，避免影响已有迁移包和 ccgui 参考资料。
 
 ## 5. 总体架构
 

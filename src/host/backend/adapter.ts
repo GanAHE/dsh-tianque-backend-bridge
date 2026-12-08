@@ -20,6 +20,7 @@ import type { BackendId, BackendProvider } from './types.js'
 import { BACKEND_LABELS, backendOfProvider } from '../../shared/routes.js'
 import { BackendRegistry, BackendSessionStore } from './registry.js'
 import { BackendStreamTranslator } from './event-translator.js'
+import { recordEvent } from '../diagnostics.js'
 import { PermissionBridge } from './permission-bridge.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
@@ -56,6 +57,8 @@ export class BackendAdapter extends LlmAdapter {
   private readonly legacyNotice = new Map<string, string>()
   private readonly permissions: PermissionBridge
   private readonly noRetry: ResolvedRetryPolicy
+  /** 插件热重载会掐断本轮后端连接；自动重试一次就能接上（新实例会 resume 同一个后端会话）。 */
+  private readonly reloadRetry: ResolvedRetryPolicy
 
   constructor(
     private readonly ctx: Context,
@@ -66,6 +69,12 @@ export class BackendAdapter extends LlmAdapter {
     super()
     this.permissions = new PermissionBridge(ctx)
     this.noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-tianque-backend-bridge')
+    this.reloadRetry = resolveRetryPolicy({
+      mode: 'normal',
+      maxRetries: 2,
+      retryableCodes: ['BRIDGE_CLOSED'],
+      backoff: { initialDelayMs: 1_000, maxDelayMs: 5_000, jitterRatio: 0.1 },
+    }, 'dsh-tianque-backend-bridge')
     ctx.on('agent/disposed', ({ agent }) => {
       const sessionId = String(agent.id)
       this.sentSkillContext.delete(sessionId)
@@ -119,8 +128,8 @@ export class BackendAdapter extends LlmAdapter {
     return { id: provider, name: backend === undefined ? provider : BACKEND_LABELS[backend] }
   }
 
-  providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
-    return this.noRetry
+  providerRetryPolicy(provider: string): ResolvedRetryPolicy {
+    return backendOfProvider(provider) === undefined ? this.noRetry : this.reloadRetry
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
@@ -171,6 +180,7 @@ export class BackendAdapter extends LlmAdapter {
     if (decision.reset) await this.store.remove(sessionId)
     const backend = decision.backend ?? requested
     if (decision.fallback) {
+      recordEvent('adapter', `backend switch ignored session=${sessionId} requested=${requested} -> ${backend}`)
       this.ctx.logger.warn(
         `[tianque-backend-bridge] backend switch ignored: session=${sessionId} requested=${options.provider} → ${requested}, bound=${decision.binding?.backend}, continuing with ${backend}`,
       )

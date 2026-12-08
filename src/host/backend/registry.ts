@@ -82,7 +82,7 @@ export class BackendRegistry {
       try {
         const entries = await Promise.race([
           provider.listModels(),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`backend model discovery timed out: ${id}`)), 15_000)),
+          new Promise<never>((_, reject) => { setTimeout(() => reject(new Error(`backend model discovery timed out: ${id}`)), 15_000).unref() }),
         ])
         const models = entries.map(model => ({ ...model, backend: id }))
         const key = this.providers.get(id)?.cacheKey?.() ?? ''

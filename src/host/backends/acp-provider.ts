@@ -19,6 +19,7 @@ import {
 } from '@agentclientprotocol/sdk'
 import type { BackendId } from '../backend/types.js'
 import { bridgeTeardownFailure } from '../backend/types.js'
+import { recordEvent } from '../diagnostics.js'
 import type {
   BackendContextUsage,
   BackendEvent,
@@ -76,7 +77,9 @@ function debug(line: string): void {
 
 /** 模型档位探测：模型数上限 + 单次超时，避免把模型列表刷新拖死。 */
 const EFFORT_PROBE_LIMIT = 60
-const EFFORT_PROBE_TIMEOUT_MS = 2_500
+const EFFORT_PROBE_TIMEOUT_MS = 1_500
+/** 整体预算：模型探测必须在 registry 的 15s 发现超时内结束。 */
+const EFFORT_PROBE_BUDGET_MS = 8_000
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -249,7 +252,7 @@ export class AcpBackendProvider implements BackendProvider {
       NodeWritable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
       NodeReadable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>,
     ))
-    const initialized = await Promise.race([
+    const initialized = await withTimeout(
       connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
@@ -257,9 +260,10 @@ export class AcpBackendProvider implements BackendProvider {
           session: { compaction: true },
         },
       }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${this.id} ACP initialize timeout`)), this.options.startTimeoutMs ?? 120_000)),
-    ]) as { agentCapabilities?: AgentCapabilitiesLike }
+      this.options.startTimeoutMs ?? 120_000,
+    ) as { agentCapabilities?: AgentCapabilitiesLike }
     this.agentCapabilities = initialized.agentCapabilities
+    recordEvent('acp', `connected id=${this.id}`)
     debug(`initialized capabilities=${JSON.stringify(initialized.agentCapabilities)}`)
     return connection
   }
@@ -274,7 +278,7 @@ export class AcpBackendProvider implements BackendProvider {
     if (proc !== undefined) {
       await Promise.race([
         new Promise<void>(resolve => proc.once('exit', () => resolve())),
-        new Promise<void>(resolve => setTimeout(resolve, 3000)),
+        new Promise<void>(resolve => { setTimeout(resolve, 3000).unref() }),
       ])
       if (proc.exitCode === null) proc.kill('SIGTERM')
     }
@@ -332,14 +336,20 @@ export class AcpBackendProvider implements BackendProvider {
   /** 探测还没见过的模型的 effort 档位；有上限，避免异常大的模型表拖慢列表刷新。 */
   private async discoverModelEfforts(connection: ClientConnection, sessionId: string, modelValues: string[]): Promise<void> {
     if (modelValues.length > EFFORT_PROBE_LIMIT) return
+    const deadline = Date.now() + EFFORT_PROBE_BUDGET_MS
     for (const value of modelValues) {
       if (this.modelEfforts.has(value)) continue
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        debug('effort probe budget exhausted; keeping session-level effort list')
+        return
+      }
       try {
         const response = await withTimeout(connection.agent.request(methods.agent.session.setConfigOption, {
           sessionId,
           configId: this.configIds.model,
           value,
-        }), EFFORT_PROBE_TIMEOUT_MS)
+        }), Math.min(EFFORT_PROBE_TIMEOUT_MS, remaining))
         const option = configOption(response.configOptions, this.configIds.effort)
         this.modelEfforts.set(value, {
           efforts: selectOptions(option).map(entry => ({ id: entry.value, name: entry.name })),
@@ -423,6 +433,7 @@ export class AcpBackendProvider implements BackendProvider {
     const responsePromise = this.connection.agent.request(methods.agent.session.prompt, { sessionId: this.session.id, prompt })
     debug(`prompt sent session=${this.session.id}`)
     void responsePromise.then(response => {
+      recordEvent('acp', `prompt stop=${response.stopReason} model=${this.session?.model ?? ''} thinking=${this.session?.thinking ?? ''}`)
       debug(`prompt response stop=${response.stopReason}`)
       const usage = usageFromResponse(response)
       if (usage !== undefined) {
@@ -537,6 +548,10 @@ export class AcpBackendProvider implements BackendProvider {
     if (this.session.model === model) return
     await this.applyConfigOption(this.configIds.model, model)
     this.session.model = model
+    // effort 档位随模型变化（opencode 会重置到该模型默认档），本地的旧值不可信；
+    // 用后端返回的当前值覆盖，避免下一轮把「上一模型的档位」当成已经生效而跳过下发。
+    const option = configOption(this.configOptions, this.configIds.effort)
+    this.session.thinking = option === undefined ? '' : currentValue(option)
   }
 
   async setThinking(level: string): Promise<void> {
@@ -559,10 +574,12 @@ export class AcpBackendProvider implements BackendProvider {
     const nearest = nearestEffort(level, selectOptions(option).map(entry => entry.value))
     if (nearest !== undefined && nearest !== currentValue(option) && await this.tryEffort(nearest)) {
       this.session.thinking = nearest
+      recordEvent('acp', `effort ${level} -> nearest ${nearest} for ${this.session.model}`)
       debug(`effort ${level} rejected by ${this.session.model}; using nearest ${nearest}`)
       return
     }
     this.session.thinking = option === undefined ? '' : currentValue(option)
+    recordEvent('acp', `effort ${level} unsupported for ${this.session.model}; keeping ${this.session.thinking}`)
     debug(`effort ${level} rejected by ${this.session.model}; keeping ${this.session.thinking}`)
   }
 
@@ -572,6 +589,7 @@ export class AcpBackendProvider implements BackendProvider {
       await this.applyConfigOption(this.configIds.effort, level)
       return true
     } catch (error) {
+      recordEvent('acp', `effort ${level} rejected for ${this.session?.model ?? ''}: ${error instanceof Error ? error.message : String(error)}`)
       debug(`effort ${level} rejected: ${error instanceof Error ? error.message : String(error)}`)
       return false
     }
@@ -612,6 +630,7 @@ export class AcpBackendProvider implements BackendProvider {
   async dispose(): Promise<void> {
     // 有进行中的 prompt 时先给出可读失败：session/close 会让后端以 cancelled 结束本轮。
     if (this.queue !== undefined) {
+      recordEvent('acp', `disposed during prompt id=${this.id} model=${this.session?.model ?? ''}`)
       this.queue.push({ type: 'complete', stopReason: 'error', failure: bridgeTeardownFailure() })
       this.queue.close()
     }

@@ -132,8 +132,6 @@ export class OmpBackendProvider implements BackendProvider {
     await this.dispose()
     const client = await this.open(options.cwd)
     this.client = client
-    if (options.model !== undefined) await client.setModel(options.model)
-    if (options.thinking !== undefined) await client.setThinking(options.thinking)
     const state = await client.request('get_state') as {
       sessionId?: string
       sessionFile?: string
@@ -144,15 +142,16 @@ export class OmpBackendProvider implements BackendProvider {
       id: String(state.sessionId ?? `omp-${Date.now()}`),
       backend: 'omp',
       model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
-      thinking: options.thinking ?? state.thinkingLevel,
+      // 档位可能被后端拒绝（该模型不支持），以 get_state 的真实值为准。
+      thinking: state.thinkingLevel ?? options.thinking,
       planMode: options.planMode ?? false,
       sessionFile: state.sessionFile,
     }
-    if (session.planMode) {
-      await client.setPlanMode(true)
-      session.planMode = true
-    }
     this.session = session
+    // 走带容错的 provider setter：档位被拒时不中断建会话。
+    if (options.model !== undefined) await this.setModel(options.model)
+    if (options.thinking !== undefined) await this.setThinking(options.thinking)
+    if (session.planMode) await this.setPlanMode(true)
     return session
   }
 
@@ -161,8 +160,6 @@ export class OmpBackendProvider implements BackendProvider {
     const client = await this.open(options.cwd)
     this.client = client
     await client.request('switch_session', { sessionPath: this.resolveSessionPath(options.backendSessionId) })
-    if (options.model !== undefined) await client.setModel(options.model)
-    if (options.thinking !== undefined) await client.setThinking(options.thinking)
     const state = await client.request('get_state') as {
       sessionId?: string
       sessionFile?: string
@@ -173,12 +170,15 @@ export class OmpBackendProvider implements BackendProvider {
       id: String(state.sessionId ?? options.backendSessionId),
       backend: 'omp',
       model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
-      thinking: options.thinking ?? state.thinkingLevel,
+      // 档位可能被后端拒绝（该模型不支持），以 get_state 的真实值为准。
+      thinking: state.thinkingLevel ?? options.thinking,
       planMode: options.planMode ?? false,
       sessionFile: state.sessionFile,
     }
     this.session = session
-    if (session.planMode) await client.setPlanMode(true)
+    if (options.model !== undefined) await this.setModel(options.model)
+    if (options.thinking !== undefined) await this.setThinking(options.thinking)
+    if (session.planMode) await this.setPlanMode(true)
     return session
   }
 
@@ -211,13 +211,15 @@ export class OmpBackendProvider implements BackendProvider {
   }
 
   async *prompt(input: BackendPrompt): AsyncIterable<BackendEvent> {
-    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
-    const before = await this.client.getUsage().catch(() => undefined)
-    yield* this.client.prompt(input.text, input.images ?? [], input.signal, this.session.id)
-    const after = await this.client.getUsage().catch(() => undefined)
+    const client = this.client
+    if (client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    const before = await client.getUsage().catch(() => undefined)
+    yield* client.prompt(input.text, input.images ?? [], input.signal, this.session.id)
+    // 本轮可能被插件卸载中断，客户端已关闭；后面只做尽力而为的用量补充。
+    const after = await client.getUsage().catch(() => undefined)
     const usage = deltaUsage(before, after)
     if (usage !== undefined) yield { type: 'usage', usage }
-    const context = await this.client.getContextUsage().catch(() => undefined)
+    const context = await client.getContextUsage().catch(() => undefined)
     if (context !== undefined) yield { type: 'context', usage: context }
   }
 

@@ -5,6 +5,7 @@ import {
   CONTROL_PORT_COUNT,
   type ControlDeleteRequest,
   type ControlDeleteResult,
+  type ControlDiagnosticsResult,
   type ControlRequest,
   type ControlResponse,
   type ControlStatus,
@@ -36,6 +37,8 @@ export interface ControlServiceOptions {
   activeSessions: () => number
   /** 后端会话目录覆盖（历史导入用）。 */
   history?: HistoryImportOptions
+  /** 导出诊断包（用户问题定位）。 */
+  diagnostics: () => Promise<ControlDiagnosticsResult>
 }
 
 /** 只接受 DSH 自身页面来源，挡住其他站点的跨站调用。 */
@@ -124,6 +127,8 @@ export class ControlService {
     switch (request.action) {
       case 'status':
         return { id: request.id, ok: true, data: await this.status(request.args?.backend) }
+      case 'diagnostics':
+        return { id: request.id, ok: true, data: await this.options.diagnostics() }
       case 'conflicts':
         // 轻量探测：只回报路由冲突，不触发任何版本探测。
         return {

@@ -1,0 +1,64 @@
+# CHANGELOG
+
+本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
+
+## 0.0.8 — 2026-12-08
+
+### 修复：会话执行被插件自身打断
+
+- **`BRIDGE_CLOSED`**：插件热重载/卸载会关闭后端连接并中断正在执行的轮次。现在用明确的
+  失败码代替含糊的 `Backend turn cancelled`，并让 DSH 的 `llm-retry` 自动重试（最多 2 次、
+  1s/2s 退避）。新插件实例会用 `resumeSession` 接回同一个后端会话。
+- 连接/关闭路径上未清理的定时器已修复：ACP `initialize` 原先每次连接泄漏一个 120 秒定时器
+  （会让进程退出多等 2 分钟，也会拖住 15 秒的模型发现超时预算）。
+
+### 修复：思考等级（effort）错配
+
+- ACP 的 `configOptions` 是**会话级**的，档位随模型变化。`listModels()` 现在**逐模型探测**
+  真实档位（带 60 个模型上限、单次 1.5s、总计 8s 预算），结果写进 `models.json` 缓存。
+  实测 45 个 opencode 模型得到 9 组不同档位；`laptop/*` 的真实档位是 low/medium/high/default，
+  没有 `max`。
+- 后端拒绝档位时不再让整轮失败：先按请求值下发，被拒后刷新当前模型的档位再试，仍失败则
+  按档位顺序就近映射（`max → high`），最后才退回后端当前档位。`mode`（plan/build）同样容错。
+- 切换模型后清空本地缓存的档位（后端会重置到新模型的默认档），避免“界面显示 max、实际跑
+  default”这种不一致。
+
+### 修复：上下文窗口
+
+- 模型上下文窗口取自 `~/.config/opencode/opencode.json` 的 `limit.context` 与 models.dev
+  缓存；缺失时切换模型会因 `no context capacity` 直接失败。现在同时支持 `opencode.contextWindows`
+  显式覆盖。
+
+### 界面
+
+- “关于与致谢”从表单里移到保存条下方的折叠页脚，且**只在「通用」页出现**，不再每个 Tab 重复。
+- 界面文案产品化：去掉实现细节（“静态说明，不随保存写入”、路由名、`requested=`、控制端点、包名映射等），
+  错误提示改成用户能照做的说法。
+- 保存按钮增加未保存状态：无改动时禁用，有改动时提示“有未保存的修改”，并标注保存范围
+  （两个后端 + 通用设置）。
+- 顶部路由冲突提示与致谢里的 CCGUI 共存说明合并表述。
+
+### 诊断导出（问题定位）
+
+- 设置页「通用 → 诊断」新增**导出诊断日志**：一键下载 JSON，包含插件/运行环境版本、配置
+  （`apiKey`/`token`/`cookie` 等字段已脱敏）、各后端模型**真实档位与上下文窗口**、后端会话
+  绑定、最近 400 条关键事件、以及 `debug.log` 尾部（未开调试时省略）。
+- 关键事件常驻内存环形缓冲（不需要再开 `TIANQUE_BRIDGE_DEBUG`）：连接/模型切换/档位被拒与
+  就近回落/卸载中断/后端切换被忽略/后端 stderr。
+- 新增 `test/diagnostics.test.mjs` 覆盖脱敏、环形缓冲上限、导出结构与文件名。
+
+### 发布产物
+
+- `dist-package/` 下重新生成 `0.0.8` 的 `tgz` 与 `portable.zip`；两者都经过 `prepack`（= `npm run check`）门槛。
+
+### 工程
+
+- 新增进程内 ACP 协议集成测试（`test/acp-integration.test.mjs`）：逐模型档位、档位回落、
+  mode 拒绝、prompt 流、运行中卸载返回 `BRIDGE_CLOSED` 而不是挂住。
+- `npm test` 改用 `--experimental-test-isolation=none`，单进程跑完，不再每个文件起子进程。
+- 新增 `scripts/verify-artifacts.mjs`：校验产物包含关键符号、源码不比产物新、客户端版本一致。
+- `npm run check` 成为发布门槛，`prepack` 强制执行。
+
+## 0.0.7 — 基线
+
+- OMP / OpenCode 双后端接入、旧 CCGUI `cli-*` 会话接管、会话列表与历史导入、控制端点。

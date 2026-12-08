@@ -10,7 +10,7 @@
 
 ## 状态
 
-当前为 `0.0.7` beta。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
+当前为 `0.0.8` beta。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
 
 建议验证环境：DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
 
@@ -34,8 +34,8 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 
 | 文件 | 大小 | 用途 |
 |---|---|---|
-| `dsh-tianque-backend-bridge-0.0.7.tgz` | ~0.9 MB | 标准 npm 包，**推荐**（依赖由 pnpm 解析） |
-| `dsh-tianque-backend-bridge-0.0.7-portable.zip` | ~6 MB | 自包含运行时依赖，用于离线/无网络环境 |
+| `dsh-tianque-backend-bridge-0.0.8.tgz` | ~0.9 MB | 标准 npm 包，**推荐**（依赖由 pnpm 解析） |
+| `dsh-tianque-backend-bridge-0.0.8-portable.zip` | ~6 MB | 自包含运行时依赖，用于离线/无网络环境 |
 
 ### 环境要求
 
@@ -46,7 +46,7 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 ### 方式一：tgz（推荐，已验证）
 
 ```bash
-dsh plugin --profile <name> add <path-to>/dsh-tianque-backend-bridge-0.0.7.tgz
+dsh plugin --profile <name> add <path-to>/dsh-tianque-backend-bridge-0.0.8.tgz
 ```
 
 `pnpm` 会把 `@agentclientprotocol/sdk`、`yaml` 等运行时依赖装进插件自身的 `node_modules`，宿主包则从 `~/.dsh/profiles/node_modules` 解析。
@@ -91,6 +91,7 @@ dsh --profile bridge-test --dump-config
 - 后端版本显示、更新检查（npm / bun 映射可配）、执行更新（固定白名单命令，活动会话时禁用）
 - 后端会话管理：列表、打开为新会话（已绑定则跳转）、删除（后端 + DSH 会话都删，带确认弹窗）
 - 打开既有后端会话时导入历史：把 OMP / OpenCode 会话尾部的真实对话（最近 60 条、单条 8 千字、总计 12 万字以内）按 DSH 事件模型写成 turn/step + 用户/助手消息，界面不再是空白新会话；会话标题回填成后端标题，会话顶部有一张上下文提示卡写明来源与导入条数；导入失败也会在会话里写明原因
+- 诊断导出：设置页「通用 → 诊断」一键下载 JSON（版本、脱敏后的配置、各模型真实档位与上下文窗口、会话绑定、最近 400 条关键事件、debug.log 尾部），不需要开调试环境变量
 - 控制通道：host 在 `127.0.0.1:39400`（被占用时顺延 10 个端口）起本地 HTTP 端点，client 直接 `fetch` 同步取结果；不写插件配置、不轮询
 - DSH LlmAdapter 后端路由：设计标识 `tianque-omp` / `tianque-opencode` / `tianque-claude` / `tianque-kimi` / `tianque-codex` / `tianque-pi` / `tianque-codebuddy`
 - 三层命名：设计标识 `tianque-*`、内部规范 key（`omp`、`pi`…）、CCGUI 迁移别名 `cli-*`（只存在于识别层，不进 `sessions.json`）
@@ -127,7 +128,7 @@ TIANQUE_BRIDGE_DEBUG=1 <启动 DSH 的命令>
 > 自举注意：DSH 桌面版的本地插件 HMR 会把 `lib/` 下的产物变化热重载成新插件实例。
 > 如果正在用本插件托管的会话（`tianque-opencode` / `tianque-omp`）跑 `npm run build`，
 > 重载会关闭该会话的后端连接，当前这一轮会以 `BRIDGE_CLOSED`（插件已重载或卸载，本轮已中断）结束。
-> 构建/测试请换用其它 provider 的会话（例如 `tianque-cloud-laptop`），或接受这一轮被中断后重发。
+> 构建/测试请换用其它 provider 的会话，或接受这一轮被中断后重发。
 
 ## 命名
 

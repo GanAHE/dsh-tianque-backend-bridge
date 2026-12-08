@@ -12,7 +12,7 @@
 - 配置页可查看后端版本、检查更新，并管理 OMP / OpenCode 的会话。
 - 打开既有后端会话时导入尾部历史，DSH 侧不再是空白会话。
 
-当前版本 `0.0.7` beta，验证环境为 DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
+当前版本 `0.0.8` beta，验证环境为 DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
 
 ### 安装
 
@@ -21,7 +21,7 @@
 dsh plugin --profile <name> add dsh-tianque-backend-bridge
 
 # 本地 tgz
-dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.7.tgz
+dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.8.tgz
 ```
 
 要求 DSH `>= 0.2.2-rc.1`、Node `>= 22`。插件目录需位于 `~/.dsh/profiles/` 之下，才能解析宿主提供的 `@deepseek-ai/*` 包。
@@ -44,7 +44,7 @@ Lets DeepSeek Harness bind a new session to a fixed backend — `DSH Native`, `O
 - The settings page shows backend versions, checks for updates and manages OMP / OpenCode sessions.
 - Opening an existing backend session imports its recent history, so the DSH side is no longer blank.
 
-Version `0.0.7` beta. Verified with DSH `0.2.2-rc.5`, OMP `19.4.0` and OpenCode `2.4.1`.
+Version `0.0.8` beta. Verified with DSH `0.2.2-rc.5`, OMP `19.4.0` and OpenCode `2.4.1`.
 
 ### Install
 
@@ -53,7 +53,7 @@ Version `0.0.7` beta. Verified with DSH `0.2.2-rc.5`, OMP `19.4.0` and OpenCode 
 dsh plugin --profile <name> add dsh-tianque-backend-bridge
 
 # local tarball
-dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.7.tgz
+dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.8.tgz
 ```
 
 Requires DSH `>= 0.2.2-rc.1` and Node `>= 22`. The plugin must live under `~/.dsh/profiles/` so it can resolve the host-provided `@deepseek-ai/*` packages.
