@@ -1,0 +1,14 @@
+node_modules/
+lib/
+dist-package/
+*.tgz
+*.zip
+*.bak
+*.log
+.local/
+.env
+.env.*
+coverage/
+.DS_Store
+Thumbs.db
+DSH-bridge-问题清单-*.md

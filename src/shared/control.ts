@@ -1,0 +1,120 @@
+/**
+ * 控制通道协议（host 与 client 共用）。
+ *
+ * 通道走 host 本地 HTTP 端点：client `fetch` POST `/control`（JSON 请求），
+ * host 同步返回 JSON 响应。早期版本用「插件配置域往返」，实测 host 侧配置不是
+ * 实时视图（client 写入落盘但 host 读不到），已废弃。
+ */
+
+/** host 控制端点端口基址；被占用时依次向后尝试 COUNT 个端口。 */
+export const CONTROL_PORT_BASE = 39400
+export const CONTROL_PORT_COUNT = 10
+
+export interface ControlVersionInfo {
+  /** `--version` 解析出的当前版本；探测失败为 undefined。 */
+  version?: string
+  /** 更新映射的 registry 包名；未配置时更新入口隐藏，仅显示版本。 */
+  packageName?: string
+  /** 包管理器：npm / bun。 */
+  manager?: 'npm' | 'bun'
+  /** 包管理器视角的已装版本（npm 全局可见时提供）。 */
+  packageCurrent?: string
+  /** registry 上的最新版本；检查失败为 undefined。 */
+  latest?: string
+  updateAvailable?: boolean
+  /** 探测/检查的错误提示。 */
+  error?: string
+}
+
+export interface ControlStatus {
+  conflicts: string[]
+  activeSessions: number
+  backends: Record<string, ControlVersionInfo>
+}
+
+export interface ControlUpdateResult {
+  ok: boolean
+  output: string
+}
+
+export interface ControlSessionEntry {
+  backendSessionId: string
+  title: string
+  /** 会话所在目录或 slug；后端未提供时省略。 */
+  cwd?: string
+  /** ISO 时间。 */
+  updatedAt?: string
+  model?: string
+  /** 已绑定的 DSH 会话 id；未绑定时省略。 */
+  dshSessionId?: string
+  /** 后端会话文件（OMP）；删除与恢复用。 */
+  file?: string
+}
+
+export interface ControlSessionList {
+  backend: string
+  sessions: ControlSessionEntry[]
+  /** 枚举失败（缺依赖、目录不存在等）时的说明；成功时省略。 */
+  error?: string
+}
+
+export interface ControlDeleteRequest {
+  backend: string
+  backendSessionId: string
+  /** 一并删除的 DSH 会话 id（都删语义）。 */
+  dshSessionId?: string
+}
+
+export interface ControlDeleteResult {
+  backendDeleted: boolean
+  bindingDeleted: boolean
+  dshDeleted: boolean
+  /** DSH 侧无法删除等说明。 */
+  note?: string
+}
+
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind'
+
+export interface ControlPrebindArgs {
+  dshSessionId: string
+  backend: string
+  backendSessionId: string
+  cwd?: string
+  model?: string
+  /** OMP 会话文件路径（resume 用）。 */
+  file?: string
+  /** 后端会话标题：用它命名新 DSH 会话，打开后能认出是哪段对话。 */
+  title?: string
+}
+
+export interface ControlRequest {
+  id: string
+  action: ControlAction
+  args?: {
+    backend?: string
+    delete?: ControlDeleteRequest
+    prebind?: ControlPrebindArgs
+  }
+}
+
+export interface ControlPrebindResult {
+  bound: true
+  /** 已导入目标 DSH 会话的后端历史消息条数。 */
+  imported?: number
+  /** 历史导入失败/跳过时的说明（不影响绑定）。 */
+  note?: string
+}
+
+export type ControlResponseData =
+  | ControlStatus
+  | ControlUpdateResult
+  | ControlSessionList
+  | ControlDeleteResult
+  | ControlPrebindResult
+
+export interface ControlResponse {
+  id: string
+  ok: boolean
+  data?: ControlResponseData
+  error?: string
+}

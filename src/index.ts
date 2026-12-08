@@ -1,0 +1,354 @@
+import type { Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { BackendAdapter } from './host/backend/adapter.js'
+import { BackendRegistry, BackendSessionStore } from './host/backend/registry.js'
+import { decideBackend, hasCommittedTurn } from './host/backend/guard.js'
+import { bridgeNotice } from './host/backend/notice.js'
+import type { BackendId } from './shared/routes.js'
+import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
+import { ControlService } from './host/control.js'
+import { OmpBackendProvider } from './host/backends/omp-provider.js'
+import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
+import { BackendSessionCatalog } from './host/session-catalog.js'
+import { sweepStaleExtensions } from './host/tools/dsh-tool-bridge.js'
+
+export const name = 'tianque-backend-bridge'
+export const inject = ['llm', 'agents'] as const
+
+export interface UpdateMapping {
+  manager: 'npm' | 'bun'
+  package: string
+}
+
+export interface Config {
+  omp: {
+    enabled: boolean
+    command: string
+    cwd: string
+    overlayPath: string
+    sessionsDir: string
+    update: UpdateMapping
+  }
+  opencode: {
+    enabled: boolean
+    command: string
+    cwd: string
+    dataDir: string
+    /** 模型 id → 上下文窗口；优先于 opencode 配置/models.dev 缓存。 */
+    contextWindows: Record<string, number>
+    update: UpdateMapping
+  }
+  tools: {
+    enabled: boolean
+    allow: string[]
+  }
+  /** 控制通道：client 写 request（JSON），host 执行后写回 response（JSON）。 */
+  control: {
+    request: string
+    response: string
+  }
+}
+
+interface ConfigRef<T> {
+  get(): T
+  /** 部分宿主实现支持直接写回；不可用时控制通道回落 settingsController。 */
+  set?(value: T): unknown
+}
+
+interface ConfigInput {
+  omp: ConfigRef<Config['omp']>
+  opencode: ConfigRef<Config['opencode']>
+  tools: ConfigRef<Config['tools']>
+  control: ConfigRef<Config['control']>
+}
+
+// 注意：volatile 字段不能嵌套在外层 volatile 对象内（cordis 校验规则），
+// update 映射作为 omp/opencode 的普通字段即可继承外层的热更新语义。
+const updateMapping = z.object({
+  manager: z.string().default('npm'),
+  package: z.string().default(''),
+}).default({ manager: 'npm', package: '' })
+
+/**
+ * `.volatile()` 由较新的 schemastery 提供（宿主共享目录里可能存在旧核心的
+ * 3.18.x，没有该方法）。目标环境要求 dsh >= 0.2.2-rc.1，这里做能力探测：
+ * 不支持时退回普通 schema，避免旧核心上直接抛 "volatile is not a function"
+ * 导致整个插件无法加载（配置热更新会退化为需重启生效）。
+ */
+const volatile = <T>(schema: T): T =>
+  typeof (schema as { volatile?: () => T }).volatile === 'function'
+    ? (schema as { volatile: () => T }).volatile()
+    : schema
+
+export const Config = z.object({
+  omp: volatile(z.object({
+    enabled: z.boolean().default(true),
+    command: z.string().default('omp'),
+    cwd: z.string().default(process.cwd()),
+    overlayPath: z.string().default(''),
+    sessionsDir: z.string().default(''),
+    update: updateMapping,
+  }).default({
+    enabled: true,
+    command: 'omp',
+    cwd: process.cwd(),
+    overlayPath: '',
+    sessionsDir: '',
+    update: { manager: 'npm', package: '' },
+  })),
+  opencode: volatile(z.object({
+    enabled: z.boolean().default(true),
+    command: z.string().default('opencode'),
+    cwd: z.string().default(process.cwd()),
+    dataDir: z.string().default(''),
+    contextWindows: z.dict(z.number()).default({}),
+    update: updateMapping,
+  }).default({
+    enabled: true,
+    command: 'opencode',
+    cwd: process.cwd(),
+    dataDir: '',
+    contextWindows: {},
+    update: { manager: 'npm', package: '' },
+  })),
+  tools: volatile(z.object({
+    enabled: z.boolean().default(true),
+    allow: z.array(z.string()).default(['skill', 'read', 'grep', 'glob']),
+  }).default({
+    enabled: true,
+    allow: ['skill', 'read', 'grep', 'glob'],
+  })),
+  control: volatile(z.object({
+    request: z.string().default(''),
+    response: z.string().default(''),
+  }).default({ request: '', response: '' })),
+})
+
+/** CCGUI 时代的 ACP agent 命令行；只做迁移承接，命令按需随版本更新。 */
+const LEGACY_AGENT_COMMANDS: Record<Exclude<BackendId, 'dsh' | 'omp' | 'opencode'>, { command: string; args: string[] }> = {
+  claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp@0.101.0'] },
+  kimi: { command: 'npx', args: ['-y', '@moonshot-ai/kimi-code@2.5.2', 'acp'] },
+  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp@2.5.0'] },
+  pi: { command: 'npx', args: ['-y', 'pi-acp@0.0.34'] },
+  codebuddy: { command: 'codebuddy', args: ['--acp'] },
+}
+
+function snapshot<T>(value: ConfigRef<T> | T): T {
+  return value !== null && typeof value === 'object' && typeof (value as ConfigRef<T>).get === 'function'
+    ? (value as ConfigRef<T>).get()
+    : value as T
+}
+
+function settingsOf(config: ConfigInput): Config {
+  return {
+    omp: snapshot(config.omp),
+    opencode: snapshot(config.opencode),
+    tools: snapshot(config.tools),
+    control: snapshot(config.control),
+  }
+}
+
+/** link: 安装不做依赖解析；定位插件根目录，缺失依赖时给出可执行的修复命令（P1-11）。 */
+function findPluginRoot(): string {
+  let dir = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 4; depth++) {
+    const manifest = join(dir, 'package.json')
+    if (existsSync(manifest)) {
+      try {
+        if ((JSON.parse(readFileSync(manifest, 'utf8')) as { name?: string }).name === 'dsh-tianque-backend-bridge') return dir
+      } catch {
+        // A broken manifest must not block the search.
+      }
+    }
+    dir = dirname(dir)
+  }
+  return dirname(fileURLToPath(import.meta.url))
+}
+
+export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
+  const home = ctx.get('dshHomePath') ?? ((...parts: string[]) => join(homedir(), '.dsh', ...parts))
+  const current = () => settingsOf(config)
+  const store = new BackendSessionStore(home('tianque-backend-bridge', 'sessions.json'))
+  await store.load()
+
+  let AcpProvider: typeof import('./host/backends/acp-provider.js').AcpBackendProvider | undefined
+  try {
+    createRequire(import.meta.url).resolve('@agentclientprotocol/sdk')
+    AcpProvider = (await import('./host/backends/acp-provider.js')).AcpBackendProvider
+  } catch {
+    ctx.logger.warn(
+      `[tianque-backend-bridge] 缺少运行时依赖，ACP 后端不可用（OMP 不受影响）。请在插件目录执行：`
+      + ` cd "${findPluginRoot()}" && npm install --omit=dev --legacy-peer-deps --ignore-scripts`,
+    )
+  }
+  const Acp = AcpProvider
+
+  void sweepStaleExtensions(home('tianque-backend-bridge', 'omp-extensions'))
+
+  const notified = new Set<string>()
+  ctx.on('agent/disposed', ({ agent }) => notified.delete(String(agent.id)))
+  ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
+    const dshSessionId = String(agent.id)
+    const decision = decideBackend(store, dshSessionId, backendOfProvider(modelSelection.provider), hasCommittedTurn(agent))
+    if (decision.reset) await store.remove(dshSessionId)
+    const result = await next()
+    if (result.kind === 'reject' || decision.notice === undefined) {
+      notified.delete(dshSessionId)
+      return result
+    }
+    // 一次性警告：切换请求被忽略时随消息流提示"继续使用已绑定后端"（P0-4）。
+    if (notified.has(dshSessionId)) return result
+    notified.add(dshSessionId)
+    return { ...result, messages: [...result.messages, bridgeNotice(decision.notice)] }
+  })
+  const registry = new BackendRegistry({
+    cachePath: home('tianque-backend-bridge', 'models.json'),
+    onModelsUpdated: backend => {
+      const route = designRouteOf(backend)
+      if (route !== undefined) ctx.emit('llm/models-updated', route)
+    },
+  })
+  const routes: string[] = []
+  // cli-* 迁移别名默认接管（旧会话兼容无开关）；已被其他插件占用时不抢注，仅提示冲突。
+  const conflicts: string[] = []
+  const occupied = (route: string): boolean => ctx.llm.listProviders().some(provider => provider.id === route)
+  const aliasesFree = !Object.keys(LEGACY_ALIASES).some(route => occupied(route))
+  if (!aliasesFree) {
+    for (const route of Object.keys(LEGACY_ALIASES)) {
+      if (occupied(route)) conflicts.push(route)
+    }
+    ctx.logger.warn(`[tianque-backend-bridge] cli-* 路由已被其他插件接管，旧会话迁移入口未注册：${conflicts.join(', ')}`)
+  }
+
+  if (current().omp.enabled) {
+    registry.register({
+      id: 'omp',
+      cacheKey: () => {
+        const options = current().omp
+        return JSON.stringify([options.command, options.cwd, options.overlayPath])
+      },
+      create: () => {
+        const options = current().omp
+        return new OmpBackendProvider({
+          command: options.command,
+          cwd: options.cwd,
+          overlayPath: options.overlayPath === '' ? undefined : options.overlayPath,
+          onStderr: line => ctx.logger.warn(`[omp] ${line}`),
+        })
+      },
+    })
+    routes.push('tianque-omp')
+    if (aliasesFree) routes.push('cli-omp')
+  }
+
+  if (current().opencode.enabled && Acp !== undefined) {
+    registry.register({
+      id: 'opencode',
+      cacheKey: () => {
+        const options = current().opencode
+        return JSON.stringify([resolveOpenCodeCommand(options.command), options.cwd])
+      },
+      create: () => {
+        const options = current().opencode
+        let discovered: Record<string, number> | undefined
+        return new Acp({
+          id: 'opencode',
+          command: resolveOpenCodeCommand(options.command),
+          cwd: options.cwd,
+          onStderr: line => ctx.logger.warn(`[opencode] ${line}`),
+          contextWindow: model => {
+            const explicit = options.contextWindows?.[model]
+            if (explicit !== undefined) return explicit
+            discovered ??= readOpenCodeContextWindows()
+            return discovered[model]
+          },
+        })
+      },
+    })
+    routes.push('tianque-opencode')
+    if (aliasesFree) routes.push('cli-opencode')
+  }
+
+  if (Acp !== undefined) {
+    for (const [id, spec] of Object.entries(LEGACY_AGENT_COMMANDS)) {
+      const backend = id as Exclude<BackendId, 'dsh' | 'omp' | 'opencode'>
+      registry.register({
+        id: backend,
+        cacheKey: () => JSON.stringify([spec.command, ...spec.args]),
+        create: () => new Acp({
+          id: backend,
+          command: spec.command,
+          args: spec.args,
+          cwd: current().opencode.cwd,
+          noModelDiscovery: true,
+          onStderr: line => ctx.logger.warn(`[${id}] ${line}`),
+        }),
+      })
+      // 设计标识与迁移别名共用同一 backend；backend key 永远不带 cli- 前缀（P1-9）。
+      routes.push(`tianque-${id}`)
+      if (aliasesFree) routes.push(`cli-${id}`)
+    }
+  }
+
+  const adapter = new BackendAdapter(ctx, registry, store, {
+    tools: current().tools,
+    extensionDir: home('tianque-backend-bridge', 'omp-extensions'),
+  })
+  ctx.effect(() => {
+    const dispose = ctx.llm.registerAdapter(routes, adapter)
+    return () => {
+      dispose()
+      void adapter.dispose()
+    }
+  }, 'tianque-backend-bridge adapters')
+
+  const catalog = new BackendSessionCatalog(store, {
+    ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
+    ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
+    // ctx.sessions 是内存态：已 released 的会话查不到，前端据此不再给会失败的「跳转」。
+    isLiveDshSession: (id) => {
+      const sessions = ctx.get('sessions') as { get?(sessionId: string): unknown } | undefined
+      if (sessions === undefined || typeof sessions.get !== 'function') return true
+      return sessions.get(id) !== undefined
+    },
+  })
+  const control = new ControlService({
+    ctx,
+    store,
+    catalog,
+    backends: () => [
+      {
+        id: 'omp',
+        enabled: current().omp.enabled,
+        command: current().omp.command,
+        updateManager: current().omp.update.manager === 'bun' ? 'bun' : 'npm',
+        updatePackage: current().omp.update.package,
+      },
+      {
+        id: 'opencode',
+        enabled: current().opencode.enabled,
+        command: resolveOpenCodeCommand(current().opencode.command),
+        updateManager: current().opencode.update.manager === 'bun' ? 'bun' : 'npm',
+        updatePackage: current().opencode.update.package,
+      },
+    ],
+    conflicts: () => conflicts,
+    activeSessions: () => adapter.activeSessionCount(),
+    history: {
+      ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
+      ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
+    },
+  })
+  await control.start()
+  ctx.effect(() => () => control.dispose(), 'tianque-backend-bridge control')
+}
+
+function resolveOpenCodeCommand(command: string): string {
+  if (process.platform !== 'win32' || command !== 'opencode' || process.env.APPDATA === undefined) return command
+  return join(process.env.APPDATA, 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')
+}

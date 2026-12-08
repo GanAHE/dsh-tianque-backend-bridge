@@ -1,0 +1,365 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import {
+  LlmAdapter,
+  LlmError,
+  ReasoningEffortId,
+  resolveRetryPolicy,
+  type GenerateOptions,
+  type LlmModelInfo,
+  type LlmResolvedModelInfo,
+  type LlmProviderInfo,
+  type RequestMessage,
+  type ResolvedRetryPolicy,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import type { BackendId, BackendProvider } from './types.js'
+import { BACKEND_LABELS, backendOfProvider } from '../../shared/routes.js'
+import { BackendRegistry, BackendSessionStore } from './registry.js'
+import { BackendStreamTranslator } from './event-translator.js'
+import { PermissionBridge } from './permission-bridge.js'
+import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
+import { bridgeNotice } from './notice.js'
+import { DshToolBridge } from '../tools/dsh-tool-bridge.js'
+
+function debug(line: string): void {
+  if (process.env.TIANQUE_BRIDGE_DEBUG !== '1') return
+  try {
+    const directory = join(homedir(), '.dsh', 'tianque-backend-bridge')
+    mkdirSync(directory, { recursive: true })
+    appendFileSync(join(directory, 'debug.log'), `${new Date().toISOString()} ${line}\n`)
+  } catch {
+    // Diagnostics must not affect the turn.
+  }
+}
+
+interface PermissionConfigurableProvider extends BackendProvider {
+  setPermissionResolver(resolver: (request: import('./types.js').BackendPermissionRequest) => Promise<import('./types.js').BackendPermissionDecision>): void
+  setToolExtension?(path: string | undefined): void
+}
+
+export interface BackendAdapterOptions {
+  tools?: {
+    enabled: boolean
+    allow: readonly string[]
+  }
+  extensionDir?: string
+}
+
+export class BackendAdapter extends LlmAdapter {
+  private readonly providers = new Map<string, BackendProvider>()
+  private readonly bridges = new Map<string, DshToolBridge>()
+  private readonly sentSkillContext = new Map<string, string>()
+  private readonly legacyNotice = new Map<string, string>()
+  private readonly permissions: PermissionBridge
+  private readonly noRetry: ResolvedRetryPolicy
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly registry: BackendRegistry,
+    private readonly store: BackendSessionStore,
+    private readonly options: BackendAdapterOptions = {},
+  ) {
+    super()
+    this.permissions = new PermissionBridge(ctx)
+    this.noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-tianque-backend-bridge')
+    ctx.on('agent/disposed', ({ agent }) => {
+      const sessionId = String(agent.id)
+      this.sentSkillContext.delete(sessionId)
+      this.legacyNotice.delete(sessionId)
+      const provider = this.providers.get(sessionId)
+      if (provider !== undefined) {
+        this.providers.delete(sessionId)
+        void provider.dispose()
+      }
+      void this.closeBridge(sessionId)
+    })
+  }
+
+  private async closeBridge(sessionId: string): Promise<void> {
+    const bridge = this.bridges.get(sessionId)
+    this.bridges.delete(sessionId)
+    await bridge?.dispose()
+  }
+
+  private async toolBridgeFor(agent: Agent, schemas: GenerateOptions['tools']): Promise<DshToolBridge | undefined> {
+    const settings = this.options.tools
+    if (settings?.enabled !== true || settings.allow.length === 0 || schemas === undefined) return undefined
+    const sessionId = String(agent.id)
+    let bridge = this.bridges.get(sessionId)
+    if (bridge === undefined) {
+      bridge = new DshToolBridge({
+        ctx: this.ctx,
+        sessionId,
+        allow: settings.allow,
+        extensionDir: this.options.extensionDir,
+        onDebug: line => debug(`tool bridge ${line}`),
+      })
+      this.bridges.set(sessionId, bridge)
+    }
+    bridge.updateSchemas(agent, schemas)
+    if (!bridge.active) {
+      try {
+        await bridge.start()
+      } catch (error) {
+        this.bridges.delete(sessionId)
+        await bridge.dispose()
+        debug(`tool bridge unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+    }
+    return bridge
+  }
+
+  providerInfo(provider: string): LlmProviderInfo {
+    const backend = backendOfProvider(provider)
+    return { id: provider, name: backend === undefined ? provider : BACKEND_LABELS[backend] }
+  }
+
+  providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
+    return this.noRetry
+  }
+
+  async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    const backend = backendOfProvider(provider)
+    if (backend === undefined) return []
+    const models = await this.registry.listModels(backend)
+    return models.map(model => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      description: model.provider,
+    }))
+  }
+
+  async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    const backend = backendOfProvider(provider)
+    if (backend === undefined) throw new Error(`unknown backend route: ${provider}`)
+    const models = await this.registry.listModels(backend)
+    const found = models.find(candidate => candidate.id === model)
+    return {
+      provider,
+      id: model,
+      name: found?.name ?? model,
+      description: found?.provider,
+      context: found?.contextWindow === undefined ? undefined : { contextWindow: found.contextWindow },
+      reasoning: found?.reasoning === undefined ? undefined : {
+        efforts: found.reasoning.efforts.map(effort => ({
+          id: ReasoningEffortId(effort.id),
+          name: effort.name,
+        })),
+        defaultEffort: found.reasoning.defaultEffort === undefined ? undefined : ReasoningEffortId(found.reasoning.defaultEffort),
+      },
+    }
+  }
+
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    if (options.sessionId === undefined) throw new Error('backend bridge requires a session id')
+    if (options.purpose !== undefined) {
+      throw new LlmError(`backend bridge does not serve auxiliary model requests (${String(options.purpose)})`, 'UNSUPPORTED_OPTION')
+    }
+    debug(`stream start provider=${options.provider} model=${options.model} session=${String(options.sessionId)}`)
+    const requested = backendOfProvider(options.provider)
+    if (requested === undefined) throw new Error(`unknown backend route: ${options.provider}`)
+    const agent = this.ctx.agents.get(options.sessionId)
+    if (agent === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
+    const sessionId = String(options.sessionId)
+    const decision = decideBackend(this.store, sessionId, requested, hasCommittedTurn(agent))
+    if (decision.reset) await this.store.remove(sessionId)
+    const backend = decision.backend ?? requested
+    if (decision.fallback) {
+      this.ctx.logger.warn(
+        `[tianque-backend-bridge] backend switch ignored: session=${sessionId} requested=${options.provider} → ${requested}, bound=${decision.binding?.backend}, continuing with ${backend}`,
+      )
+    }
+    const toolBridge = await this.toolBridgeFor(agent, options.tools)
+    // 切换请求被忽略时沿用已绑定后端上次实际使用的模型/强度，避免跨后端的模型 id 打到错误后端。
+    const boundModel = decision.binding?.model
+    const model = decision.fallback && boundModel !== undefined && boundModel !== '' && boundModel !== 'native'
+      ? boundModel
+      : options.model
+    const thinking = decision.fallback ? decision.binding?.thinking : options.reasoningEffort
+    const provider = await this.providerFor(sessionId, backend, agent, options, model, thinking, toolBridge)
+    const prompt = extractPrompt(options.messages)
+    const skillContext = toolBridge?.hasTool('skill') === true ? skillCatalogOf(options.messages) : undefined
+    const notice = this.legacyNotice.get(sessionId)
+    if (notice !== undefined) this.legacyNotice.delete(sessionId)
+    const promptText = [
+      ...(notice === undefined ? [] : [notice]),
+      ...(skillContext === undefined || this.sentSkillContext.get(sessionId) === skillContext ? [] : [skillContext]),
+      prompt.text,
+    ].filter(part => part !== '').join('\n\n')
+    if (skillContext !== undefined && this.sentSkillContext.get(sessionId) !== skillContext) {
+      this.sentSkillContext.set(sessionId, skillContext)
+    }
+    debug(`stream prompt text=${promptText.length} images=${prompt.images.length} preview=${JSON.stringify(promptText.slice(0, 80))}`)
+    if (promptText === '' && prompt.images.length === 0) throw new Error('backend bridge received an empty user prompt')
+    const signal = options.signal ?? new AbortController().signal
+    await provider.setModel(model)
+    if (thinking !== undefined) await provider.setThinking(thinking)
+    const plan = this.planModeOf(agent)
+    await provider.setPlanMode(plan)
+    if (this.store.get(String(options.sessionId))?.planMode !== plan) {
+      await this.store.update(String(options.sessionId), { planMode: plan })
+    }
+    const translator = new BackendStreamTranslator()
+    for await (const event of provider.prompt({ text: promptText, images: prompt.images, signal })) {
+      debug(`stream event ${event.type}`)
+      if (event.type === 'permission') {
+        await provider.handlePermission(event.request)
+        continue
+      }
+      for (const chunk of translator.push(event)) yield chunk
+    }
+    debug('stream finalize')
+    for (const chunk of translator.finalize()) yield chunk
+  }
+
+  private planModeOf(agent: Agent): boolean {
+    try {
+      const plan = this.ctx.get('planMode') as
+        | { get(agent: Agent): { active: boolean; pending?: boolean } }
+        | undefined
+      const value = plan?.get(agent)
+      return value?.pending ?? value?.active ?? false
+    } catch {
+      return false
+    }
+  }
+
+  private async providerFor(
+    dshSessionId: string,
+    backend: BackendId,
+    agent: Agent,
+    options: GenerateOptions,
+    model: string,
+    thinking: string | undefined,
+    toolBridge?: DshToolBridge,
+  ): Promise<BackendProvider> {
+    const mcpServers = toolBridge?.endpoint === undefined
+      ? undefined
+      : [{ name: 'dsh-tools', url: toolBridge.endpoint }]
+    const existing = this.providers.get(dshSessionId)
+    if (existing !== undefined) {
+      if (existing.id === backend) return existing
+      // 未提交会话换后端（失败轮次重试）：回收旧 provider 重新建会话，不锁死（P2-14）。
+      this.providers.delete(dshSessionId)
+      await existing.dispose()
+    }
+    // 后端归属已由 decideBackend 统一判定，这里只做解析与建连（P0-3）。
+    const record = this.store.get(dshSessionId)
+    const binding = record !== undefined && record.backend === backend ? record : undefined
+    const provider = this.registry.create(backend)
+    const configurable = provider as PermissionConfigurableProvider
+    configurable.setPermissionResolver?.(request => this.permissions.resolve(agent, request, options.signal ?? new AbortController().signal))
+    if (backend === 'omp' && toolBridge !== undefined) {
+      configurable.setToolExtension?.(await toolBridge.ompExtension())
+    }
+    const cwd = agent.session.header.cwd
+    if (cwd === undefined) throw new Error('agent session has no working directory')
+    const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined
+    if (binding === undefined && legacyId !== undefined) {
+      try {
+        const session = await provider.resumeSession({
+          cwd,
+          backendSessionId: legacyId,
+          model,
+          thinking,
+          planMode: false,
+          ...(mcpServers === undefined ? {} : { mcpServers }),
+        })
+        await this.store.putIfAbsent(dshSessionId, session, cwd)
+      } catch (error) {
+        debug(`legacy CCGUI session ${legacyId} could not be resumed: ${error instanceof Error ? error.message : String(error)}`)
+        const session = await provider.createSession({
+          cwd,
+          model,
+          thinking,
+          planMode: false,
+          ...(mcpServers === undefined ? {} : { mcpServers }),
+        })
+        await this.store.putIfAbsent(dshSessionId, session, cwd)
+        this.legacyNotice.set(dshSessionId, LEGACY_RESET_NOTICE)
+        // 提示同时进消息流（UI 可见）与下一轮上下文，避免用户误以为旧历史还在（P2-15）。
+        agent.inject(bridgeNotice(LEGACY_RESET_NOTICE))
+      }
+    } else if (binding === undefined) {
+      const session = await provider.createSession({
+        cwd,
+        model,
+        thinking,
+        planMode: false,
+        ...(mcpServers === undefined ? {} : { mcpServers }),
+      })
+      await this.store.putIfAbsent(dshSessionId, session, cwd)
+    } else {
+      await provider.resumeSession({
+        cwd,
+        backendSessionId: binding.backendSessionFile ?? binding.backendSessionId,
+        model,
+        thinking,
+        planMode: binding.planMode,
+        ...(mcpServers === undefined ? {} : { mcpServers }),
+      })
+    }
+    this.providers.set(dshSessionId, provider)
+    return provider
+  }
+
+  async dispose(): Promise<void> {
+    const providers = [...this.providers.values()]
+    const bridges = [...this.bridges.values()]
+    this.providers.clear()
+    this.bridges.clear()
+    this.sentSkillContext.clear()
+    this.legacyNotice.clear()
+    await Promise.all([...providers.map(provider => provider.dispose()), ...bridges.map(bridge => bridge.dispose())])
+  }
+
+  /** 当前活动后端会话数（更新守卫用）。 */
+  activeSessionCount(): number {
+    return this.providers.size
+  }
+}
+
+const LEGACY_RESET_NOTICE = '（CCGUI 旧后端会话无法恢复，已新建一个后端会话；它不记得旧后端侧的历史。）'
+
+function skillCatalogOf(messages: readonly RequestMessage[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.role !== 'user' || !('source' in message) || message.source === undefined) continue
+    const sourceKind = (message.source as { kind?: unknown }).kind
+    if (sourceKind !== 'skill-catalog') continue
+    const text = message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+      .join('\n')
+      .trim()
+    if (text === '') continue
+    return `DSH skill catalog for this session. Use the DSH skill tool exposed by this connection to load a skill by its exact name. Do not copy or use an external agent's private skill directory for these skills.\n\n${text}`
+  }
+  return undefined
+}
+
+function extractPrompt(messages: readonly RequestMessage[]): { text: string; images: Array<{ data: string; mimeType: string }> } {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.role !== 'user') continue
+    if ('source' in message && message.source !== undefined && message.source.kind !== 'user') continue
+    const text: string[] = []
+    const images: Array<{ data: string; mimeType: string }> = []
+    for (const block of message.content) {
+      if (block.type === 'text') text.push(block.text)
+      if (block.type === 'image') {
+        const attachment = block.attachment as unknown as { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown }
+        const data = typeof attachment.data === 'string' ? attachment.data : typeof attachment.base64 === 'string' ? attachment.base64 : undefined
+        const mimeType = typeof attachment.mimeType === 'string' ? attachment.mimeType : typeof attachment.mime_type === 'string' ? attachment.mime_type : 'image/png'
+        if (data !== undefined) images.push({ data, mimeType })
+      }
+    }
+    return { text: text.join('\n'), images }
+  }
+  return { text: '', images: [] }
+}

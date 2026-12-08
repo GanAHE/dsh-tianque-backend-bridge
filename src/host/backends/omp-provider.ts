@@ -1,0 +1,281 @@
+import type { SpawnOptions } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type {
+  BackendContextUsage,
+  BackendEvent,
+  BackendModel,
+  BackendPermissionDecision,
+  BackendPermissionRequest,
+  BackendPrompt,
+  BackendProvider,
+  BackendSession,
+  BackendUsage,
+  CreateBackendSessionOptions,
+  ResumeBackendSessionOptions,
+} from '../backend/types.js'
+import { OmpRpcClient, type OmpRpcClientOptions } from './omp-rpc-client.js'
+import { matchPermissionOption } from '../backend/permission-match.js'
+import { resolveWindowsCommand } from '../windows-command.js'
+
+const USAGE_COUNTERS = [
+  'inputTokens',
+  'outputTokens',
+  'reasoningTokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'totalTokens',
+] as const
+
+/**
+ * OMP 的 `get_session_stats` 是会话累计值，而 DSH 的 `usage` 流块按步累加。
+ * 直接透传会把累计值当成单步用量：上下文显示成累计输入（2.1M/307K），
+ * 底部总量也翻倍。这里取相邻两次统计的差值；缺少基线时宁可不报。
+ */
+export function deltaUsage(
+  before: BackendUsage | undefined,
+  after: BackendUsage | undefined,
+): BackendUsage | undefined {
+  if (before === undefined || after === undefined) return undefined
+  const delta: BackendUsage = {}
+  for (const field of USAGE_COUNTERS) {
+    const next = after[field]
+    if (next === undefined) continue
+    delta[field] = Math.max(0, next - (before[field] ?? 0))
+  }
+  if (delta.inputTokens === undefined || delta.outputTokens === undefined) return undefined
+  if (after.cost !== undefined) {
+    delta.cost = {
+      amount: Math.max(0, after.cost.amount - (before.cost?.amount ?? 0)),
+      currency: after.cost.currency,
+    }
+  }
+  return delta
+}
+
+export interface OmpBackendProviderOptions {
+  command?: string
+  extraArgs?: string[]
+  overlayPath?: string
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  startTimeoutMs?: number
+  spawn?: OmpRpcClientOptions['spawn']
+  onStderr?: (line: string) => void
+  resolvePermission?: (request: BackendPermissionRequest) => Promise<BackendPermissionDecision>
+}
+
+export class OmpBackendProvider implements BackendProvider {
+  readonly id = 'omp' as const
+  private client: OmpRpcClient | undefined
+  private session: BackendSession | undefined
+  private toolExtension: string | undefined
+  private readonly sessionPaths = new Map<string, string>()
+  private modelCache: { at: number; models: BackendModel[] } | undefined
+
+  constructor(private readonly options: OmpBackendProviderOptions) {}
+
+  setPermissionResolver(resolver: (request: BackendPermissionRequest) => Promise<BackendPermissionDecision>): void {
+    this.options.resolvePermission = resolver
+  }
+
+  setToolExtension(path: string | undefined): void {
+    this.toolExtension = path
+  }
+
+  private args(ephemeral: boolean): string[] {
+    return [
+      '--mode',
+      'rpc-ui',
+      '--approval-mode',
+      'always-ask',
+      ...(ephemeral ? ['--no-session'] : []),
+      ...(ephemeral || this.toolExtension === undefined ? [] : ['--extension', this.toolExtension]),
+      ...(this.options.overlayPath === undefined ? [] : ['--config', this.options.overlayPath]),
+      ...(this.options.extraArgs ?? []),
+    ]
+  }
+
+  private async open(cwd: string, ephemeral = false): Promise<OmpRpcClient> {
+    const resolved = resolveWindowsCommand(
+      this.options.command ?? 'omp',
+      this.args(ephemeral),
+      this.options.env,
+    )
+    const client = new OmpRpcClient({
+      command: resolved.command,
+      args: resolved.args,
+      cwd,
+      env: this.options.env,
+      startTimeoutMs: this.options.startTimeoutMs,
+      spawn: this.options.spawn,
+      onStderr: this.options.onStderr,
+    })
+    await client.start()
+    return client
+  }
+
+  async listModels(): Promise<BackendModel[]> {
+    if (this.modelCache !== undefined && Date.now() - this.modelCache.at < 60_000) return this.modelCache.models
+    const client = await this.open(this.options.cwd, true)
+    try {
+      const models = await client.listModels()
+      this.modelCache = { at: Date.now(), models }
+      return models
+    } finally {
+      await client.close()
+    }
+  }
+
+  async createSession(options: CreateBackendSessionOptions): Promise<BackendSession> {
+    await this.dispose()
+    const client = await this.open(options.cwd)
+    this.client = client
+    if (options.model !== undefined) await client.setModel(options.model)
+    if (options.thinking !== undefined) await client.setThinking(options.thinking)
+    const state = await client.request('get_state') as {
+      sessionId?: string
+      sessionFile?: string
+      model?: { provider?: string; id?: string }
+      thinkingLevel?: string
+    }
+    const session: BackendSession = {
+      id: String(state.sessionId ?? `omp-${Date.now()}`),
+      backend: 'omp',
+      model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
+      thinking: options.thinking ?? state.thinkingLevel,
+      planMode: options.planMode ?? false,
+      sessionFile: state.sessionFile,
+    }
+    if (session.planMode) {
+      await client.setPlanMode(true)
+      session.planMode = true
+    }
+    this.session = session
+    return session
+  }
+
+  async resumeSession(options: ResumeBackendSessionOptions): Promise<BackendSession> {
+    await this.dispose()
+    const client = await this.open(options.cwd)
+    this.client = client
+    await client.request('switch_session', { sessionPath: this.resolveSessionPath(options.backendSessionId) })
+    if (options.model !== undefined) await client.setModel(options.model)
+    if (options.thinking !== undefined) await client.setThinking(options.thinking)
+    const state = await client.request('get_state') as {
+      sessionId?: string
+      sessionFile?: string
+      model?: { provider?: string; id?: string }
+      thinkingLevel?: string
+    }
+    const session: BackendSession = {
+      id: String(state.sessionId ?? options.backendSessionId),
+      backend: 'omp',
+      model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
+      thinking: options.thinking ?? state.thinkingLevel,
+      planMode: options.planMode ?? false,
+      sessionFile: state.sessionFile,
+    }
+    this.session = session
+    if (session.planMode) await client.setPlanMode(true)
+    return session
+  }
+
+  private resolveSessionPath(id: string): string {
+    if (existsSync(id)) return id
+    const cached = this.sessionPaths.get(id)
+    if (cached !== undefined) return cached
+    const root = join(homedir(), '.omp', 'agent', 'sessions')
+    const visit = (directory: string): string | undefined => {
+      let entries
+      try {
+        entries = readdirSync(directory, { withFileTypes: true })
+      } catch {
+        return undefined
+      }
+      for (const entry of entries) {
+        const path = join(directory, entry.name)
+        if (entry.isDirectory()) {
+          const found = visit(path)
+          if (found !== undefined) return found
+        } else if (entry.isFile() && entry.name.endsWith(`_${id}.jsonl`)) {
+          return path
+        }
+      }
+      return undefined
+    }
+    const found = visit(root)
+    if (found !== undefined) this.sessionPaths.set(id, found)
+    return found ?? id
+  }
+
+  async *prompt(input: BackendPrompt): AsyncIterable<BackendEvent> {
+    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    const before = await this.client.getUsage().catch(() => undefined)
+    yield* this.client.prompt(input.text, input.images ?? [], input.signal, this.session.id)
+    const after = await this.client.getUsage().catch(() => undefined)
+    const usage = deltaUsage(before, after)
+    if (usage !== undefined) yield { type: 'usage', usage }
+    const context = await this.client.getContextUsage().catch(() => undefined)
+    if (context !== undefined) yield { type: 'context', usage: context }
+  }
+
+  async cancel(): Promise<void> {
+    await this.client?.cancel()
+  }
+
+  async setModel(model: string): Promise<void> {
+    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    if (this.session.model === model) return
+    await this.client.setModel(model)
+    this.session.model = model
+  }
+
+  async setThinking(level: string): Promise<void> {
+    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    if (this.session.thinking === level) return
+    try {
+      await this.client.setThinking(level)
+      this.session.thinking = level
+    } catch (error) {
+      // 档位不在当前模型允许范围内时保留原值，不要让整轮失败（与 ACP 后端一致）。
+      this.options.onStderr?.(`[omp] thinking level ${level} rejected: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  async setPlanMode(enabled: boolean): Promise<void> {
+    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    if (this.session.planMode === enabled) return
+    await this.client.setPlanMode(enabled)
+    this.session.planMode = enabled
+  }
+
+  async handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision> {
+    const decision = this.options.resolvePermission === undefined
+      ? { kind: 'reject', scope: 'once' } as const
+      : await this.options.resolvePermission(request)
+    const option = matchPermissionOption(request.options, decision)
+    if (decision.kind === 'cancel' || option === undefined) {
+      this.client?.respondExtensionUi(request.id, { type: 'extension_ui_response', id: request.id, cancelled: true })
+    } else {
+      this.client?.respondExtensionUi(request.id, { type: 'extension_ui_response', id: request.id, value: option.name })
+    }
+    return decision
+  }
+
+  async getUsage(): Promise<BackendUsage | undefined> {
+    return await this.client?.getUsage()
+  }
+
+  async getContextUsage(): Promise<BackendContextUsage | undefined> {
+    return await this.client?.getContextUsage()
+  }
+
+  async dispose(): Promise<void> {
+    const client = this.client
+    this.client = undefined
+    this.session = undefined
+    await client?.close()
+  }
+}

@@ -1,0 +1,1505 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import type { Context } from '@deepseek-ai/cordis'
+import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
+import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
+import type { ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+
+declare const __PLUGIN_VERSION__: string
+
+const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ === 'string' ? __PLUGIN_VERSION__ : 'dev'
+
+interface UpdateMapping {
+  manager: string
+  package: string
+}
+
+/** 后端配置的 UI 视图：两个后端共用形状，各自的专属字段互为空。 */
+interface BackendSettings {
+  enabled: boolean
+  command: string
+  cwd: string
+  overlayPath?: string
+  sessionsDir?: string
+  dataDir?: string
+  update: UpdateMapping
+}
+
+interface BridgeSettings {
+  omp: BackendSettings
+  opencode: BackendSettings
+  tools: { enabled: boolean; allow: string[] }
+  control: { request: string; response: string }
+}
+
+interface ConfigSnapshot {
+  status?: string
+  value?: BridgeSettings
+  revision?: number
+}
+
+interface ConfigFormScope {
+  getSnapshot(): ConfigSnapshot
+  mutate(ops: Array<{ op: 'set'; path: string[]; value: unknown }>, revision?: number): Promise<unknown>
+}
+
+interface SlotRegistry {
+  inject(key: string, callback: () => unknown): void
+  register(spec: Record<string, unknown>, component: unknown): unknown
+}
+
+interface Observable<T> {
+  subscribe(listener: (value: T) => void): () => void
+  getSnapshot(): T
+}
+
+interface SessionRow {
+  projectionValues?: { modelSelection?: unknown }
+}
+
+interface SessionListState {
+  byId: Record<string, SessionRow | undefined>
+}
+
+interface SessionBindingLike {
+  session: {
+    projections: {
+      faceOf(key: string): SessionProjectionFace
+    }
+  }
+}
+
+interface SessionProjectionFace {
+  getSnapshot(): unknown
+}
+
+interface SessionsService {
+  list: Observable<SessionListState>
+  binding?(sessionId: string): SessionBindingLike | undefined
+  /** 新建 DSH 会话并返回其 id。 */
+  create?(opts?: { cwd?: string }): Promise<string>
+}
+
+/** 客户端会话导航面（dsh-client-ui-workspace）；旧版宿主缺失时功能降级。 */
+interface UiWorkspaceLike {
+  openSession(target: string): void
+  archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
+}
+
+interface ModelGroup {
+  id: string
+  models?: Array<{ id: string; name?: string }>
+}
+
+interface ModelDirectoryStateView {
+  current?: { provider: string; model: string } | null
+  groups: readonly ModelGroup[]
+}
+
+interface ModelSelectionResult {
+  ok: boolean
+  error?: { code?: string; message?: string }
+}
+
+interface ModelDirectoryLike {
+  store: ModelDirectoryStore
+  load(): Promise<ModelDirectoryStateView>
+  select(selection: { provider: string; model: string; reasoningEffort?: string }): Promise<unknown>
+}
+
+interface ModelDirectoryStore {
+  subscribe(listener: () => void): () => void
+  getSnapshot(): ModelDirectoryStateView
+}
+
+interface ModelDirectoryResolver {
+  directoryFor(sessionId: string): ModelDirectoryLike
+}
+
+const wrappedModelDirectories = new WeakMap<object, ModelDirectoryLike>()
+
+interface BridgeClientContext {
+  configForms: { get(namespace: string): ConfigFormScope }
+  slots: SlotRegistry
+  sessions?: SessionsService
+  modelDirectories?: ModelDirectoryResolver
+  effect(callback: () => (() => void) | void, label?: string): unknown
+  inject(deps: string[], callback: (child: BridgeClientContext & {
+    sidebarRightTabs?: SidebarTabRegistry
+    uiWorkspace?: UiWorkspaceLike
+  }) => void): void
+}
+
+interface SidebarTabRegistry {
+  register(spec: Record<string, unknown>): unknown
+}
+
+interface BackendViewProps {
+  sessionId?: string
+  useProjection?: (key: string) => unknown
+}
+
+interface BackendIdentity {
+  key: BackendId
+  label: string
+  route: string
+  tint: string
+  border: string
+  accent: string
+}
+
+/** 控制通道请求（client 写配置，host 轮询执行后写回）。 */
+interface ControlPanel {
+  request<T = unknown>(action: ControlRequest['action'], args?: ControlRequest['args'], timeoutMs?: number): Promise<T>
+}
+
+const DEEPSEEK_PATH = 'M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.494 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.822 2.48 2.914.392.051.625.177.891.672-.802.09-2.155.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c-.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z'
+const OMP_PATH = 'M10 14h44v9H43v33h-9V23h-9v22h-9V23H10z'
+const OPENCODE_PATH = 'M16 6H8v12h8V6zm4 16H4V2h16v20z'
+
+const BACKEND_STYLES: Record<BackendId, { tint: string; border: string; accent: string }> = {
+  dsh: { tint: 'color-mix(in srgb, #4D6BFE 10%, transparent)', border: 'color-mix(in srgb, #4D6BFE 26%, transparent)', accent: '#4D6BFE' },
+  omp: { tint: 'color-mix(in srgb, #D946EF 11%, transparent)', border: 'color-mix(in srgb, #D946EF 28%, transparent)', accent: '#A21CAF' },
+  opencode: { tint: 'color-mix(in srgb, #6366F1 11%, transparent)', border: 'color-mix(in srgb, #6366F1 27%, transparent)', accent: '#6B7CFF' },
+  claude: { tint: 'color-mix(in srgb, #D97757 11%, transparent)', border: 'color-mix(in srgb, #D97757 28%, transparent)', accent: '#D97757' },
+  kimi: { tint: 'color-mix(in srgb, #4C7DFF 11%, transparent)', border: 'color-mix(in srgb, #4C7DFF 28%, transparent)', accent: '#4C7DFF' },
+  codex: { tint: 'color-mix(in srgb, #10A37F 11%, transparent)', border: 'color-mix(in srgb, #10A37F 28%, transparent)', accent: '#10A37F' },
+  pi: { tint: 'color-mix(in srgb, #7C3AED 11%, transparent)', border: 'color-mix(in srgb, #7C3AED 28%, transparent)', accent: '#7C3AED' },
+  codebuddy: { tint: 'color-mix(in srgb, #0FA3B1 11%, transparent)', border: 'color-mix(in srgb, #0FA3B1 28%, transparent)', accent: '#0FA3B1' },
+} as const
+
+const BACKEND_ACRONYMS: Partial<Record<BackendId, string>> = {
+  claude: 'CL',
+  kimi: 'KI',
+  codex: 'CX',
+  pi: 'PI',
+  codebuddy: 'CB',
+}
+
+function BackendMark({ backend, size = 16 }: { backend: BackendIdentity['key']; size?: number }) {
+  const gradientId = useId().replace(/:/g, '')
+  if (backend === 'omp') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true" style={{ flex: 'none' }}>
+        <defs>
+          <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stopColor="#FF5CC8" />
+            <stop offset=".5" stopColor="#8B5CF6" />
+            <stop offset="1" stopColor="#22D3EE" />
+          </linearGradient>
+        </defs>
+        <path fill={`url(#${gradientId})`} d={OMP_PATH} />
+      </svg>
+    )
+  }
+  if (backend === 'opencode') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
+        <path fill="#6B7CFF" fillRule="evenodd" clipRule="evenodd" d={OPENCODE_PATH} />
+      </svg>
+    )
+  }
+  const acronym = BACKEND_ACRONYMS[backend]
+  if (acronym !== undefined) {
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          width: size,
+          height: size,
+          flex: 'none',
+          borderRadius: 4,
+          background: BACKEND_STYLES[backend].accent,
+          color: '#fff',
+          fontSize: size >= 16 ? 8 : 7,
+          fontWeight: 700,
+          lineHeight: 1,
+        }}
+      >
+        {acronym}
+      </span>
+    )
+  }
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
+      <path fill="#4D6BFE" d={DEEPSEEK_PATH} />
+    </svg>
+  )
+}
+
+// 与 host 共用 src/shared/routes.ts 的同一张映射表（含 cli-* 迁移别名），两侧不再各写一份。
+function backendKeyOf(provider: string | undefined): BackendIdentity['key'] {
+  return backendOfProvider(provider) ?? 'dsh'
+}
+
+function backendIdentity(provider: string | undefined): BackendIdentity {
+  const key = backendKeyOf(provider)
+  return { key, label: BACKEND_LABELS[key], route: provider ?? (key === 'dsh' ? 'DSH Native' : ''), ...BACKEND_STYLES[key] }
+}
+
+function readSelection(value: unknown): { provider?: string; model?: string } {
+  if (value === null || typeof value !== 'object') return {}
+  const record = value as Record<string, unknown>
+  return {
+    provider: typeof record.provider === 'string' ? record.provider : undefined,
+    model: typeof record.model === 'string' ? record.model : undefined,
+  }
+}
+
+function selectionOf(value: unknown): { provider?: string; model?: string } {
+  if (value === null || typeof value !== 'object') return {}
+  const record = value as Record<string, unknown>
+  if (typeof record.provider === 'string' || typeof record.model === 'string') return readSelection(record)
+  const next = readSelection(record.next)
+  if (next.provider !== undefined || next.model !== undefined) return next
+  return readSelection(record.lastUsed)
+}
+
+function BackendBadge(props: BackendViewProps) {
+  const selection = selectionOf(props.useProjection?.('modelSelection'))
+  const backend = backendIdentity(selection.provider)
+  return (
+    <span
+      title={`后端：${backend.label} · 路由：${backend.route}${selection.model === undefined ? '' : ` · 模型：${selection.model}`}。首次发送后后端固定；切换请求会被忽略并继续使用已绑定后端，如需切换请新建会话。`}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 5,
+        height: 28,
+        padding: '0 9px 0 7px',
+        border: `1px solid ${backend.border}`,
+        borderRadius: 7,
+        background: backend.tint,
+        color: 'var(--dsw-alias-label-primary, #1f2329)',
+        fontSize: 12,
+        lineHeight: '18px',
+        fontWeight: 500,
+        whiteSpace: 'nowrap',
+        flex: 'none',
+      }}
+    >
+      <BackendMark backend={backend.key} />
+      {backend.label}
+    </span>
+  )
+}
+
+function providerOfSession(row: SessionRow | undefined): string | undefined {
+  return selectionOf(row?.projectionValues?.modelSelection).provider
+}
+
+function sessionProjection(sessions: SessionsService | undefined, sessionId: string): unknown {
+  try {
+    return sessions?.binding?.(sessionId)?.session.projections.faceOf('modelSelection').getSnapshot()
+  } catch {
+    return undefined
+  }
+}
+
+function lastUsedProviderOfValue(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.provider === 'string') return record.provider
+  return readSelection(record.lastUsed).provider
+}
+
+function lastUsedSelectionOfValue(value: unknown): { provider: string; model: string } | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  const direct = readSelection(record)
+  if (direct.provider !== undefined && direct.model !== undefined) {
+    return { provider: direct.provider, model: direct.model }
+  }
+  const lastUsed = readSelection(record.lastUsed)
+  if (lastUsed.provider !== undefined && lastUsed.model !== undefined) {
+    return { provider: lastUsed.provider, model: lastUsed.model }
+  }
+  return undefined
+}
+
+function wrapModelDirectory(
+  directory: ModelDirectoryLike,
+  sessionId: string,
+  sessions: SessionsService | undefined,
+): ModelDirectoryLike {
+  const cached = wrappedModelDirectories.get(directory as object)
+  if (cached !== undefined) return cached
+  // A blank session may still choose a backend; once a request has used one,
+  // the native picker must only expose that backend's provider group.
+  // The wrapper keeps an identity-stable snapshot for useSyncExternalStore.
+  const lockedBackend = (): BackendIdentity['key'] | undefined => {
+    const provider = lastUsedProviderOfValue(
+      sessionProjection(sessions, sessionId)
+        ?? sessions?.list.getSnapshot().byId[sessionId]?.projectionValues?.modelSelection,
+    )
+    return provider === undefined ? undefined : backendKeyOf(provider)
+  }
+  let cachedInput: ModelDirectoryStateView | undefined
+  let cachedLock: BackendIdentity['key'] | undefined
+  let cachedOutput: ModelDirectoryStateView | undefined
+  const filter = (state: ModelDirectoryStateView): ModelDirectoryStateView => {
+    const locked = lockedBackend()
+    if (state === cachedInput && locked === cachedLock && cachedOutput !== undefined) return cachedOutput
+    const groups = locked === undefined
+      ? state.groups
+      : state.groups.filter(group => backendKeyOf(group.id) === locked)
+    const output = groups.length === state.groups.length ? state : { ...state, groups }
+    cachedInput = state
+    cachedLock = locked
+    cachedOutput = output
+    return output
+  }
+  const store = new Proxy(directory.store, {
+    get(target, property) {
+      if (property === 'getSnapshot') return () => filter(target.getSnapshot())
+      const value = Reflect.get(target, property, target) as unknown
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  let repaired = false
+  const load = async (): Promise<ModelDirectoryStateView> => {
+    const state = await directory.load()
+    const locked = lockedBackend()
+    if (!repaired && locked !== undefined && state.current != null && backendKeyOf(state.current.provider) !== locked) {
+      const restore = lastUsedSelectionOfValue(
+        sessionProjection(sessions, sessionId)
+          ?? sessions?.list.getSnapshot().byId[sessionId]?.projectionValues?.modelSelection,
+      )
+      if (restore !== undefined) {
+        repaired = true
+        await directory.select(restore).catch(() => undefined)
+        return filter(await directory.load())
+      }
+    }
+    return filter(state)
+  }
+  const select = async (selection: { provider: string; model: string; reasoningEffort?: string }): Promise<ModelSelectionResult | undefined> => {
+    const locked = lockedBackend()
+    if (locked !== undefined && backendKeyOf(selection.provider) !== locked) {
+      return {
+        ok: false,
+        error: {
+          code: 'BACKEND_IMMUTABLE',
+          message: `后端在首次发送后固定：本会话已绑定 ${BACKEND_LABELS[locked]}（requested=${selection.provider}/${selection.model}），该请求会被忽略并继续使用已绑定后端。需要切换后端请新建会话。`,
+        },
+      }
+    }
+    const first = await directory.select(selection) as ModelSelectionResult | undefined
+    if (first === undefined || first.ok || first.error?.code !== 'gateway/internal' || !/Failed to fetch/i.test(first.error.message ?? '')) return first
+    // A transient transport fault should not turn a valid model pick into a dead end.
+    await new Promise(resolve => setTimeout(resolve, 250))
+    return await directory.select(selection) as ModelSelectionResult | undefined
+  }
+  const wrapped = new Proxy(directory, {
+    get(target, property) {
+      if (property === 'store') return store
+      if (property === 'load') return load
+      if (property === 'select') return select
+      const value = Reflect.get(target, property, target) as unknown
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  wrappedModelDirectories.set(directory as object, wrapped)
+  return wrapped
+}
+
+function SessionBackendMark({ sessionId, sessions }: { sessionId: string; sessions: SessionsService }) {
+  const list = sessions.list
+  const provider = useSyncExternalStore(
+    useCallback(listener => list.subscribe(listener), [list]),
+    () => lastUsedProviderOfValue(sessionProjection(sessions, sessionId))
+      ?? providerOfSession(list.getSnapshot().byId[sessionId]),
+  )
+  if (provider === undefined) return null
+  const backend = backendIdentity(provider)
+  return (
+    <span
+      title={`后端：${backend.label}`}
+      style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 16, height: 16, flex: 'none' }}
+    >
+      <BackendMark backend={backend.key} size={14} />
+    </span>
+  )
+}
+
+function BackendSidebarCard(props: BackendViewProps) {
+  const selection = selectionOf(props.useProjection?.('modelSelection'))
+  const backend = backendIdentity(selection.provider)
+  return (
+    <div style={{ padding: 14, display: 'grid', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <strong style={{ fontSize: 13, color: 'var(--dsw-alias-label-primary, #222)' }}>会话后端</strong>
+        <BackendBadge {...props} />
+      </div>
+      <div style={{ display: 'grid', gap: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary, #666)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>底层 Agent</span>
+          <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{backend.label}</span>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>路由</span>
+          <code style={{ color: 'var(--dsw-alias-label-primary, #222)', fontSize: 11 }}>{backend.route}</code>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>模型</span>
+          <span style={{ color: 'var(--dsw-alias-label-primary, #222)', textAlign: 'right', overflowWrap: 'anywhere' }}>{selection.model ?? '未选择'}</span>
+        </div>
+      </div>
+      <p style={{ margin: 0, padding: '8px 10px', borderRadius: 6, background: 'var(--dsw-alias-button-ghost-active-fill, transparent)', color: 'var(--dsw-alias-label-secondary, inherit)', fontSize: 11, lineHeight: '17px' }}>
+        首次发送后后端固定：切换请求会被忽略并继续使用已绑定后端。需要换底层 Agent 时请新建会话。
+      </p>
+    </div>
+  )
+}
+
+function BackendTabTitle() {
+  return <span>后端</span>
+}
+
+const NAMESPACE = 'tianque-backend-bridge'
+const BACKEND_TAB_ID = 'dsh-tianque-backend-bridge.backend'
+const BACKEND_TAB_KIND = 'tianque-backend'
+
+// 样式只用宿主确实定义的主题变量（曾用 --dsw-alias-interactive-bg-normal /
+// --dsw-alias-bg-layer-1，这两者不存在 → 回落到硬编码浅色底，深色主题下白字压浅底，
+// 按钮/输入框看起来是空白的）。
+const inputStyle: CSSProperties = {
+  width: '100%',
+  boxSizing: 'border-box',
+  padding: '8px 10px',
+  border: '1px solid var(--dsw-alias-border-l4, var(--dsw-alias-button-ghost-active-border, currentColor))',
+  borderRadius: 'var(--dsw-radius-sm, 6px)',
+  background: 'var(--dsw-alias-button-ghost-active-fill, transparent)',
+  color: 'var(--dsw-alias-label-primary, inherit)',
+  fontSize: 13,
+}
+
+const labelStyle: CSSProperties = {
+  display: 'grid',
+  gap: 6,
+  marginBottom: 14,
+  color: 'var(--dsw-alias-label-secondary, inherit)',
+  fontSize: 12,
+}
+
+const sectionStyle: CSSProperties = {
+  display: 'grid',
+  gap: 4,
+  padding: '16px 0',
+  borderBottom: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.35))',
+}
+
+/** 保存操作条：贴在表单末尾，上方留一条分隔线，避免和下面的致谢混在一起。 */
+const actionBarStyle: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: 12,
+  marginTop: 12,
+  paddingTop: 12,
+  borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.35))',
+}
+
+/** 页脚（关于/致谢）：静态说明，放在保存条下面，不进表单流。 */
+const footerStyle: CSSProperties = {
+  marginTop: 4,
+  paddingTop: 10,
+  borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.2))',
+}
+
+const buttonStyle: CSSProperties = {
+  padding: '8px 16px',
+  border: '1px solid var(--dsw-alias-button-ghost-active-border, var(--dsw-alias-border-l3, currentColor))',
+  borderRadius: 'var(--dsw-radius-sm, 6px)',
+  background: 'var(--dsw-alias-button-ghost-active-fill, transparent)',
+  color: 'var(--dsw-alias-label-primary, inherit)',
+  cursor: 'pointer',
+}
+
+const dangerButtonStyle: CSSProperties = {
+  ...buttonStyle,
+  border: '1px solid color-mix(in srgb, #e5484d 55%, transparent)',
+  color: '#e5484d',
+}
+
+/** host 控制端点端口缓存：命中后复用，连接失败时重新扫描。 */
+let controlPort: number | undefined
+
+function controlPorts(): number[] {
+  const ports: number[] = []
+  if (controlPort !== undefined) ports.push(controlPort)
+  for (let offset = 0; offset < CONTROL_PORT_COUNT; offset++) {
+    const port = CONTROL_PORT_BASE + offset
+    if (port !== controlPort) ports.push(port)
+  }
+  return ports
+}
+
+function makeControlPanel(_scope: ConfigFormScope): ControlPanel {
+  let queue: Promise<unknown> = Promise.resolve()
+  const request = <T,>(action: ControlRequest['action'], args?: ControlRequest['args'], timeoutMs = 30_000): Promise<T> => {
+    const run = async (): Promise<T> => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const payload: ControlRequest = { id, action, ...(args === undefined ? {} : { args }) }
+      const body = JSON.stringify(payload)
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), timeoutMs)
+      try {
+        let lastError = '未知错误'
+        for (const port of controlPorts()) {
+          try {
+            const res = await fetch(`http://127.0.0.1:${port}/control`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body,
+              signal: controller.signal,
+            })
+            if (!res.ok) throw new Error(`控制端点返回 HTTP ${res.status}`)
+            const parsed = await res.json() as ControlResponse
+            controlPort = port
+            if (!parsed.ok) throw new Error(parsed.error ?? '控制请求失败')
+            return parsed.data as T
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            // 只有连接类失败才换端口重试；业务错误直接抛出。
+            if (/Failed to fetch|NetworkError|Load failed|aborted|fetch/i.test(message)) {
+              lastError = message
+              continue
+            }
+            throw error
+          }
+        }
+        throw new Error(
+          `控制端点不可达（127.0.0.1:${CONTROL_PORT_BASE}~${CONTROL_PORT_BASE + CONTROL_PORT_COUNT - 1}）：`
+          + `插件可能未启用、刚重载或端口被占用。${lastError}`,
+        )
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    const chained = queue.then(run, run)
+    queue = chained.catch(() => undefined)
+    return chained
+  }
+  return { request }
+}
+
+interface ConfirmState {
+  title: string
+  detail: ReactNode
+  confirmLabel: string
+  onConfirm: () => Promise<void>
+}
+
+function ConfirmDialog({ state, busy, onBusy, onClose }: { state: ConfirmState; busy: boolean; onBusy: (v: boolean) => void; onClose: () => void }) {
+  const titleId = useId()
+  const cancelRef = useRef<HTMLButtonElement>(null)
+
+  // 打开时聚焦「取消」，Esc 关闭；执行中不允许关闭，避免确认动作被中途打断。
+  useEffect(() => {
+    cancelRef.current?.focus()
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [busy, onClose])
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1000,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'rgba(0, 0, 0, 0.45)',
+      }}
+      onClick={() => { if (!busy) onClose() }}
+    >
+      <div
+        onClick={event => event.stopPropagation()}
+        style={{
+          width: 380,
+          maxWidth: 'calc(100vw - 32px)',
+          padding: 18,
+          borderRadius: 10,
+          border: '1px solid var(--dsw-alias-border-l4, var(--dsw-alias-button-ghost-active-border, currentColor))',
+          background: 'var(--dsw-alias-button-elevated-fill, var(--dsw-alias-button-floating-fill, #1f1f1f))',
+          boxShadow: '0 12px 40px rgba(0,0,0,0.25)',
+          display: 'grid',
+          gap: 10,
+        }}
+      >
+        <strong id={titleId} style={{ fontSize: 14, color: 'var(--dsw-alias-label-primary, #222)' }}>{state.title}</strong>
+        <div style={{ fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary, #555)' }}>{state.detail}</div>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
+          <button ref={cancelRef} type="button" style={buttonStyle} disabled={busy} onClick={onClose}>取消</button>
+          <button
+            type="button"
+            style={dangerButtonStyle}
+            disabled={busy}
+            onClick={() => {
+              onBusy(true)
+              void state.onConfirm().finally(() => { onBusy(false); onClose() })
+            }}
+          >
+            {busy ? '执行中…' : state.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function UpdateCard({ backend, control }: { backend: 'omp' | 'opencode'; control: ControlPanel }) {
+  const [info, setInfo] = useState<ControlStatus['backends'][string]>()
+  const [loading, setLoading] = useState(false)
+  const [output, setOutput] = useState('')
+  const [error, setError] = useState('')
+
+  const check = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const status = await control.request<ControlStatus>('status', { backend })
+      setInfo(status.backends[backend])
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setLoading(false)
+    }
+  }, [backend, control])
+
+  useEffect(() => { void check() }, [check])
+
+  const update = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    setOutput('')
+    try {
+      const result = await control.request<{ ok: boolean; output: string }>('update', { backend }, 600_000)
+      setOutput(result.output)
+      await check()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setLoading(false)
+    }
+  }, [backend, control, check])
+
+  return (
+    <div style={{ display: 'grid', gap: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <strong style={{ fontSize: 13, color: 'var(--dsw-alias-label-primary, #222)' }}>版本与更新</strong>
+        <button type="button" style={buttonStyle} disabled={loading} onClick={() => void check()}>
+          {loading ? '检查中…' : '检查更新'}
+        </button>
+      </div>
+      <div style={{ display: 'grid', gap: 4, fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>CLI 版本</span>
+          <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.version ?? '—'}</span>
+        </div>
+        {info?.packageCurrent === undefined ? null : (
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+            <span>包版本</span>
+            <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info.packageCurrent}</span>
+          </div>
+        )}
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span>最新版本</span>
+          <span style={{ color: 'var(--dsw-alias-label-primary, #222)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {info?.latest ?? (info?.packageName === undefined ? '未配置更新映射' : '—')}
+            {info?.updateAvailable === true ? (
+              <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
+            ) : null}
+          </span>
+        </div>
+        {info?.error === undefined ? null : (
+          <div style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, overflowWrap: 'anywhere' }}>{info.error}</div>
+        )}
+      </div>
+      {info?.packageName === undefined ? null : (
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" style={buttonStyle} disabled={loading} onClick={() => void update()}>
+            {loading ? '更新中…' : '执行更新'}
+          </button>
+          <span style={{ alignSelf: 'center', fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+            {info.manager ?? 'npm'} update -g {info.packageName}
+          </span>
+        </div>
+      )}
+      {output === '' ? null : (
+        <pre style={{ margin: 0, padding: 10, maxHeight: 220, overflow: 'auto', borderRadius: 6, background: 'var(--dsw-alias-button-ghost-active-fill, transparent)', color: 'var(--dsw-alias-label-primary, inherit)', fontSize: 11, lineHeight: '16px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{output}</pre>
+      )}
+      {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
+    </div>
+  )
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/** 列表副标题用的相对时间。 */
+function formatRelative(iso: string | undefined): string {
+  if (iso === undefined) return ''
+  const time = new Date(iso).getTime()
+  if (Number.isNaN(time)) return ''
+  const diff = Date.now() - time
+  if (diff < 60_000) return '刚刚'
+  if (diff < 60 * 60_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  if (diff < DAY_MS) return `${Math.floor(diff / (60 * 60_000))} 小时前`
+  if (diff < 2 * DAY_MS) return '昨天'
+  if (diff < 7 * DAY_MS) return `${Math.floor(diff / DAY_MS)} 天前`
+  const date = new Date(time)
+  const sameYear = date.getFullYear() === new Date().getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return sameYear ? `${month}-${day}` : `${date.getFullYear()}-${month}-${day}`
+}
+
+/** 目录名（分组标题）；空目录归到「未指定目录」。 */
+function projectName(cwd: string | undefined): string {
+  if (cwd === undefined || cwd === '') return '未指定目录'
+  const trimmed = cwd.replace(/[\\/]+$/, '')
+  const index = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+  return index < 0 ? trimmed : trimmed.slice(index + 1) || trimmed
+}
+
+/** 按工作目录分组，组与组内均按最近活动时间倒序。 */
+function groupByProject(entries: ControlSessionEntry[]): Array<{ cwd: string; entries: ControlSessionEntry[] }> {
+  const buckets = new Map<string, ControlSessionEntry[]>()
+  for (const entry of entries) {
+    const key = entry.cwd ?? ''
+    const bucket = buckets.get(key)
+    if (bucket === undefined) buckets.set(key, [entry])
+    else bucket.push(entry)
+  }
+  const groups = [...buckets.entries()].map(([cwd, items]) => ({
+    cwd,
+    entries: [...items].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
+  }))
+  groups.sort((a, b) => (b.entries[0]?.updatedAt ?? '').localeCompare(a.entries[0]?.updatedAt ?? ''))
+  return groups
+}
+
+function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectories, onConfirm }: {
+  backend: 'omp' | 'opencode'
+  control: ControlPanel
+  uiWorkspace?: UiWorkspaceLike
+  sessions?: SessionsService
+  modelDirectories?: ModelDirectoryResolver
+  onConfirm: (state: ConfirmState) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [list, setList] = useState<ControlSessionList>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  // 正在打开的会话：按钮显示「打开中…」并禁用，避免连点建出多个 DSH 会话。
+  const [openingId, setOpeningId] = useState<string>()
+  const opening = useRef(false)
+  // 分组折叠状态：key 为 cwd，默认展开。
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const groups = useMemo(() => groupByProject(list?.sessions ?? []), [list])
+
+  // 懒加载：展开时才发起查询。
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const result = await control.request<ControlSessionList>('sessions', { backend }, 60_000)
+      setList(result)
+      if (result.error !== undefined) setError(result.error)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setLoading(false)
+    }
+  }, [backend, control])
+
+  const openEntry = useCallback(async (entry: ControlSessionEntry) => {
+    if (opening.current) return
+    opening.current = true
+    setOpeningId(entry.backendSessionId)
+    setError('')
+    setNotice('')
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+    const createSession = (cwd?: string): Promise<string> => Promise.race([
+      sessions!.create!(cwd === undefined ? undefined : { cwd }),
+      wait(15_000).then(() => { throw new Error('创建会话超时（宿主未返回会话 id）') }),
+    ])
+    try {
+      const bound = entry.dshSessionId
+      // DSH 里还活着 → 直接跳转；会话引用已释放等失败情况回落为「打开」。
+      if (bound !== undefined && uiWorkspace !== undefined && sessions?.list.getSnapshot().byId[bound] !== undefined) {
+        try {
+          uiWorkspace.openSession(bound)
+          return
+        } catch {
+          // 落到下面的新建流程：同一后端会话重新接管。
+        }
+      }
+      if (sessions?.create === undefined || uiWorkspace === undefined) {
+        throw new Error('当前宿主未提供会话创建/导航服务')
+      }
+      console.debug(`[tianque-backend-bridge] openEntry: creating session for ${entry.backendSessionId}`)
+      let dshSessionId: string
+      try {
+        dshSessionId = await createSession(entry.cwd)
+      } catch (reason) {
+        // 后端记录的目录可能已被删除/不可写：退回宿主默认目录再建一次，不再让「打开」直接失败。
+        if (entry.cwd === undefined) throw reason
+        console.debug(`[tianque-backend-bridge] openEntry: create with cwd failed, retrying: ${reason instanceof Error ? reason.message : String(reason)}`)
+        dshSessionId = await createSession()
+      }
+      console.debug(`[tianque-backend-bridge] openEntry: created ${dshSessionId}`)
+      console.debug('[tianque-backend-bridge] openEntry: prebinding')
+      // 预绑定既有后端会话：首轮发送即 resume；host 同时把后端历史写入新会话并回填标题。
+      const prebound = await control.request<ControlPrebindResult>('prebind', {
+        prebind: {
+          dshSessionId,
+          backend,
+          backendSessionId: entry.backendSessionId,
+          ...(entry.cwd === undefined ? {} : { cwd: entry.cwd }),
+          ...(entry.model === undefined ? {} : { model: entry.model }),
+          ...(entry.file === undefined ? {} : { file: entry.file }),
+          ...(entry.title === undefined || entry.title === '' ? {} : { title: entry.title }),
+        },
+      })
+      if ((prebound.imported ?? 0) > 0) setNotice(`已导入 ${prebound.imported} 条历史消息。`)
+      else if (prebound.note !== undefined) setNotice(prebound.note)
+      // 绑定关系回写到列表：本行立刻变成「已绑定 / 跳转」，不用刷新也不需要再点一次。
+      setList(previous => previous === undefined ? previous : {
+        ...previous,
+        sessions: previous.sessions.map(item => item.backendSessionId === entry.backendSessionId
+          ? { ...item, dshSessionId }
+          : item),
+      })
+      // 会话进入列表后再导航，避免刚创建时引用未就绪。
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (sessions.list.getSnapshot().byId[dshSessionId] !== undefined) break
+        await wait(200)
+      }
+      try {
+        uiWorkspace.openSession(dshSessionId)
+        console.debug(`[tianque-backend-bridge] openEntry: opened ${dshSessionId}`)
+      } catch {
+        setNotice('已创建并绑定会话，请在左侧会话列表中打开。')
+      }
+      // 模型目录 scope 要等会话被导航激活后才可解析（此前 directoryFor 抛
+      // "ui-model-selection: ... resolved no scope"）。这里在导航后重试，把会话切到
+      // 对应后端的模型路由；始终切不过去就明确提示，避免用户以为在跟后端说话。
+      let modelReady = false
+      for (let attempt = 0; attempt < 10 && !modelReady; attempt++) {
+        try {
+          const directory = modelDirectories?.directoryFor(dshSessionId)
+          if (directory === undefined) {
+            await wait(300)
+            continue
+          }
+          const state = await directory.load().catch(() => undefined)
+          const group = state?.groups.find(candidate => backendKeyOf(candidate.id) === backend)
+          const models = group?.models ?? []
+          const model = (entry.model !== undefined && models.some(candidate => candidate.id === entry.model))
+            ? entry.model
+            : models[0]?.id
+          if (group === undefined || model === undefined) break
+          await directory.select({ provider: group.id, model })
+          modelReady = true
+          console.debug(`[tianque-backend-bridge] openEntry: model -> ${group.id}/${model}`)
+        } catch {
+          // scope 尚未就绪：等待后重试。
+          await wait(300)
+        }
+      }
+      if (!modelReady) {
+        setNotice(current => [
+          current,
+          `未能自动切到 ${BACKEND_LABELS[backend]} 模型，请在底部手动选择 ${BACKEND_LABELS[backend]} 下的模型后再发送。`,
+        ].filter(text => text !== '').join(' '))
+      }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason)
+      console.debug(`[tianque-backend-bridge] openEntry failed: ${message}`)
+      setError(message)
+    } finally {
+      opening.current = false
+      setOpeningId(undefined)
+    }
+  }, [backend, control, modelDirectories, sessions, uiWorkspace])
+
+  const deleteEntry = useCallback((entry: ControlSessionEntry) => {
+    onConfirm({
+      title: `删除 ${BACKEND_LABELS[backend]} 会话`,
+      detail: (
+        <span>
+          将删除会话「{entry.title === '' ? entry.backendSessionId : entry.title}」的后端记录与全部消息历史
+          {entry.dshSessionId === undefined ? '。' : '，并把对应的 DSH 会话一并删除（含消息历史）。'}
+          此操作不可恢复。
+        </span>
+      ),
+      confirmLabel: '确认删除',
+      onConfirm: async () => {
+        setError('')
+        setNotice('')
+        try {
+          const result = await control.request<{ backendDeleted: boolean; bindingDeleted: boolean; note?: string }>('delete', {
+            backend,
+            delete: {
+              backend,
+              backendSessionId: entry.backendSessionId,
+              ...(entry.dshSessionId === undefined ? {} : { dshSessionId: entry.dshSessionId }),
+            },
+          }, 60_000)
+          if (entry.dshSessionId !== undefined) {
+            await uiWorkspace?.archiveSession(entry.dshSessionId, { stopActivity: true }).catch(() => undefined)
+          }
+          setNotice(result.backendDeleted
+            ? (entry.dshSessionId === undefined ? '已删除后端会话。' : '已删除后端会话，并归档了对应的 DSH 会话。')
+            : `后端删除未完成${result.note === undefined ? '' : `：${result.note}`}`)
+          await load()
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : String(reason))
+        }
+      },
+    })
+  }, [backend, control, load, onConfirm, uiWorkspace])
+
+  return (
+    <div style={{ display: 'grid', gap: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <strong style={{ fontSize: 13, color: 'var(--dsw-alias-label-primary, #222)' }}>后端会话</strong>
+        <div style={{ display: 'flex', gap: 8 }}>
+          {list === undefined ? null : (
+            <button type="button" style={buttonStyle} disabled={loading} onClick={() => void load()}>
+              {loading ? '刷新中…' : '刷新'}
+            </button>
+          )}
+          <button
+            type="button"
+            style={buttonStyle}
+            disabled={loading}
+            onClick={() => {
+              const next = !open
+              setOpen(next)
+              if (next && list === undefined) void load()
+            }}
+          >
+            {open ? '收起' : '展开查询'}
+          </button>
+        </div>
+      </div>
+      {open ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {/* 操作反馈放在列表上方：列表变长后不会藏在滚动底部。 */}
+          {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
+          {notice === '' ? null : <div role="status" style={{ color: '#16a34a', fontSize: 12 }}>{notice}</div>}
+          {list === undefined || list.sessions.length === 0 ? null : (
+            <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+              打开会把该会话最近的历史导入新的 DSH 会话，并沿用后端会话标题。
+            </div>
+          )}
+          {loading && list === undefined ? <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>查询中…</div> : null}
+          {list === undefined ? null : list.sessions.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>没有会话。</div>
+          ) : (
+            <>
+              <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                共 {list.sessions.length} 个会话 · {groups.length} 个项目
+              </div>
+              {groups.map(group => {
+                const isCollapsed = collapsed[group.cwd] === true
+                return (
+                  <div key={group.cwd === '' ? '\u0000empty' : group.cwd} style={{ display: 'grid', gap: 4 }}>
+                    <button
+                      type="button"
+                      title={group.cwd === '' ? '未指定目录' : group.cwd}
+                      onClick={() => setCollapsed(prev => ({ ...prev, [group.cwd]: !isCollapsed }))}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        width: '100%',
+                        padding: '6px 8px',
+                        border: 'none',
+                        borderRadius: 6,
+                        background: 'transparent',
+                        color: 'var(--dsw-alias-label-secondary, inherit)',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <span style={{ flex: 'none', width: 10, fontSize: 10, opacity: 0.75 }}>{isCollapsed ? '▸' : '▾'}</span>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {projectName(group.cwd)}
+                      </span>
+                      <span style={{ flex: 'none', padding: '0 6px', borderRadius: 8, background: 'var(--dsw-alias-button-ghost-active-fill, rgba(128,128,128,0.16))', fontSize: 10.5 }}>
+                        {group.entries.length}
+                      </span>
+                      <span style={{ flex: 1, minWidth: 0, fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary, #777)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>
+                        {group.cwd === '' ? '' : group.cwd}
+                      </span>
+                    </button>
+                    {isCollapsed ? null : group.entries.map(entry => (
+                      <div
+                        key={entry.backendSessionId}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: '8px 10px 8px 18px',
+                          border: '1px solid var(--dsw-alias-border-l4, var(--dsw-alias-button-ghost-active-border, currentColor))',
+                          borderRadius: 7,
+                          background: 'var(--dsw-alias-button-ghost-active-fill, transparent)',
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0, display: 'grid', gap: 3 }}>
+                          <span
+                            title={entry.title === '' ? '未命名会话' : entry.title}
+                            style={{ fontSize: 12.5, fontWeight: entry.title === '' ? 400 : 500, color: entry.title === '' ? 'var(--dsw-alias-label-tertiary, #777)' : 'var(--dsw-alias-label-primary, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
+                            {entry.title === '' ? '未命名会话' : entry.title}
+                          </span>
+                          <span style={{ display: 'flex', gap: 6, fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                            <span style={{ flex: 'none' }}>{formatRelative(entry.updatedAt)}</span>
+                            {entry.model === undefined ? null : (
+                              <>
+                                <span style={{ flex: 'none', opacity: 0.5 }}>·</span>
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.model}</span>
+                              </>
+                            )}
+                            <span style={{ flex: 'none', opacity: 0.5 }}>·</span>
+                            <span style={{ flex: 'none', fontFamily: 'var(--dsw-font-mono, monospace)' }}>{entry.backendSessionId.slice(0, 8)}</span>
+                          </span>
+                        </div>
+                        {entry.dshSessionId === undefined ? null : (
+                          <span
+                            title={`已绑定 DSH 会话 ${entry.dshSessionId}`}
+                            style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 12%, transparent)', color: '#4D6BFE', fontSize: 11, whiteSpace: 'nowrap', flex: 'none' }}
+                          >
+                            已绑定
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          style={{ ...buttonStyle, padding: '5px 12px', fontSize: 12, flex: 'none' }}
+                          disabled={openingId !== undefined}
+                          onClick={() => void openEntry(entry)}
+                        >
+                          {openingId === entry.backendSessionId
+                            ? '打开中…'
+                            : entry.dshSessionId !== undefined && sessions?.list.getSnapshot().byId[entry.dshSessionId] !== undefined ? '跳转' : '打开'}
+                        </button>
+                        <button
+                          type="button"
+                          style={{ ...dangerButtonStyle, padding: '5px 12px', fontSize: 12, flex: 'none' }}
+                          disabled={openingId !== undefined}
+                          onClick={() => deleteEntry(entry)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )
+              })}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, sessions, modelDirectories, onConfirm }: {
+  backend: 'omp' | 'opencode'
+  panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
+  control: ControlPanel
+  settings: BridgeSettings
+  onPatch: (patch: Partial<BackendSettings>) => void
+  uiWorkspace?: UiWorkspaceLike
+  sessions?: SessionsService
+  modelDirectories?: ModelDirectoryResolver
+  onConfirm: (state: ConfirmState) => void
+}) {
+  const isOmp = backend === 'omp'
+  const entry = settings[backend]
+  return (
+    <>
+      <section style={sectionStyle}>
+        <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>{BACKEND_LABELS[backend]}</h3>
+        <label style={labelStyle}>
+          <span><input type="checkbox" checked={entry.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => onPatch({ enabled: event.target.checked })} /> 启用 {BACKEND_LABELS[backend]} 后端</span>
+        </label>
+        <label style={labelStyle}>可执行文件
+          <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
+        </label>
+        <label style={labelStyle}>默认工作目录
+          <input style={inputStyle} value={entry.cwd} onChange={event => onPatch({ cwd: event.target.value })} />
+        </label>
+        {isOmp ? (
+          <>
+            <label style={labelStyle}>Config overlay（可选）
+              <input style={inputStyle} value={entry.overlayPath ?? ''} onChange={event => onPatch({ overlayPath: event.target.value })} placeholder="留空使用 OMP 原生配置" />
+            </label>
+            <label style={labelStyle}>会话目录（可选）
+              <input style={inputStyle} value={entry.sessionsDir ?? ''} onChange={event => onPatch({ sessionsDir: event.target.value })} placeholder="留空使用默认 ~/.omp/agent/sessions" />
+            </label>
+          </>
+        ) : (
+          <label style={labelStyle}>数据目录（可选）
+            <input style={inputStyle} value={entry.dataDir ?? ''} onChange={event => onPatch({ dataDir: event.target.value })} placeholder="留空使用默认 ~/.local/share/opencode" />
+          </label>
+        )}
+        <label style={labelStyle}>更新包名（可选，配置后开放更新检查与执行）
+          <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : '例如 @opencode/cli'} />
+        </label>
+        <label style={labelStyle}>包管理器
+          <select style={inputStyle} value={entry.update.manager} onChange={event => onPatch({ update: { ...entry.update, manager: event.target.value } })}>
+            <option value="npm">npm</option>
+            <option value="bun">bun</option>
+          </select>
+        </label>
+      </section>
+
+      <section style={sectionStyle}>
+        <UpdateCard backend={backend} control={control} />
+      </section>
+
+      <section style={sectionStyle}>
+        <SessionPanel
+          backend={backend}
+          control={control}
+          uiWorkspace={uiWorkspace}
+          sessions={sessions}
+          modelDirectories={modelDirectories}
+          onConfirm={onConfirm}
+        />
+      </section>
+    </>
+  )
+}
+
+export function ConfigSection({ panel, control, services }: {
+  panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
+  control: ControlPanel
+  services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike }
+}) {
+  const [settings, setSettings] = useState<BridgeSettings>()
+  const [savedSnapshot, setSavedSnapshot] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState('')
+  const [tab, setTab] = useState<'omp' | 'opencode' | 'general'>('omp')
+  const [confirm, setConfirm] = useState<ConfirmState>()
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [conflicts, setConflicts] = useState<string[]>([])
+
+  useEffect(() => {
+    let active = true
+    void panel.read().then(value => {
+      if (active) {
+        setSettings(value)
+        setSavedSnapshot(JSON.stringify(value))
+      }
+    }).catch(error => {
+      if (active) setMessage(error instanceof Error ? error.message : String(error))
+    }).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => { active = false }
+  }, [panel])
+
+  // 轻量冲突探测：路由接管冲突（如 CCGUI 占用 cli-*）只在打开面板时提示一次。
+  useEffect(() => {
+    let active = true
+    void control.request<ControlStatus>('conflicts', undefined, 10_000)
+      .then(status => { if (active) setConflicts(status.conflicts) })
+      .catch(() => undefined)
+    return () => { active = false }
+  }, [control])
+
+  const update = (patch: Partial<BridgeSettings>): void => {
+    setMessage('')
+    setSettings(previous => previous === undefined ? previous : { ...previous, ...patch })
+  }
+
+  const updateBackend = (backend: 'omp' | 'opencode') => (patch: Partial<BackendSettings>): void => {
+    setMessage('')
+    setSettings(previous => previous === undefined ? previous : {
+      ...previous,
+      [backend]: { ...previous[backend], ...patch },
+    })
+  }
+
+  const save = async (): Promise<void> => {
+    if (settings === undefined) return
+    setSaving(true)
+    setMessage('')
+    try {
+      await panel.write(settings)
+      setSavedSnapshot(JSON.stringify(settings))
+      setMessage('已保存')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (loading) return <p style={{ color: 'var(--dsw-alias-label-secondary, #555)' }}>加载中…</p>
+  if (settings === undefined) return <p role="alert">{message || '配置不可用'}</p>
+
+  const dirty = JSON.stringify(settings) !== savedSnapshot
+
+  const tabs: Array<{ key: typeof tab; label: string }> = [
+    { key: 'omp', label: 'OMP' },
+    { key: 'opencode', label: 'OpenCode' },
+    { key: 'general', label: '通用' },
+  ]
+
+  return (
+    <div style={{ display: 'grid', gap: 8, maxWidth: 760 }}>
+      <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 13 }}>
+        v{PLUGIN_VERSION} · 新建会话时选择后端，首次发送后固定（切换请求会被忽略并继续使用已绑定后端）。DSH 原生界面、权限和统计保持不变。
+      </p>
+
+      {conflicts.length === 0 ? null : (
+        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
+          检测到路由冲突：{conflicts.join('、')} 已被其他插件接管（可能是 CCGUI），本插件未注册对应的旧会话入口。请禁用冲突插件后重启，旧会话才能由本插件接管。
+        </div>
+      )}
+
+      <div
+        role="tablist"
+        aria-label="后端配置"
+        onKeyDown={event => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+          event.preventDefault()
+          const index = tabs.findIndex(item => item.key === tab)
+          const offset = event.key === 'ArrowRight' ? 1 : -1
+          const next = tabs[(index + offset + tabs.length) % tabs.length]
+          if (next === undefined) return
+          setTab(next.key)
+          requestAnimationFrame(() => document.getElementById(`tianque-backend-tab-${next.key}`)?.focus())
+        }}
+        style={{ display: 'flex', gap: 4, borderBottom: '1px solid var(--dsw-alias-border-l4, #e5e5e5)' }}
+      >
+        {tabs.map(item => (
+          <button
+            key={item.key}
+            id={`tianque-backend-tab-${item.key}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.key}
+            aria-controls="tianque-backend-panel"
+            tabIndex={tab === item.key ? 0 : -1}
+            onClick={() => setTab(item.key)}
+            style={{
+              padding: '8px 16px',
+              border: 'none',
+              borderBottom: tab === item.key ? '2px solid #4D6BFE' : '2px solid transparent',
+              background: 'transparent',
+              color: tab === item.key ? 'var(--dsw-alias-label-primary, #222)' : 'var(--dsw-alias-label-secondary, #666)',
+              fontSize: 13,
+              fontWeight: tab === item.key ? 600 : 400,
+              cursor: 'pointer',
+            }}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      <div
+        role="tabpanel"
+        id="tianque-backend-panel"
+        aria-labelledby={`tianque-backend-tab-${tab}`}
+        style={{ display: 'grid', gap: 8 }}
+      >
+        {tab === 'omp' ? (
+          <BackendTab
+            backend="omp"
+            panel={panel}
+            control={control}
+            settings={settings}
+            onPatch={updateBackend('omp')}
+            uiWorkspace={services.uiWorkspace}
+            sessions={services.sessions}
+            modelDirectories={services.modelDirectories}
+            onConfirm={setConfirm}
+          />
+        ) : null}
+        {tab === 'opencode' ? (
+          <BackendTab
+            backend="opencode"
+            panel={panel}
+            control={control}
+            settings={settings}
+            onPatch={updateBackend('opencode')}
+            uiWorkspace={services.uiWorkspace}
+            sessions={services.sessions}
+            modelDirectories={services.modelDirectories}
+            onConfirm={setConfirm}
+          />
+        ) : null}
+        {tab === 'general' ? (
+          <>
+            <section style={sectionStyle}>
+              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>DSH 工具桥</h3>
+              <label style={labelStyle}>
+                <span><input type="checkbox" checked={settings.tools.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => update({ tools: { ...settings.tools, enabled: event.target.checked } })} /> 向外层 Agent 暴露 DSH 工具</span>
+              </label>
+              <label style={labelStyle}>允许的工具（逗号分隔）
+                <input style={inputStyle} value={settings.tools.allow.join(', ')} onChange={event => update({ tools: { ...settings.tools, allow: event.target.value.split(',').map(item => item.trim()).filter(Boolean) } })} placeholder="skill, read, grep, glob" />
+              </label>
+              <p style={{ margin: 0, color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+                OpenCode 走 ACP MCP，OMP 走会话级 extension；工具执行仍受 DSH 权限和 sandbox 约束。
+              </p>
+            </section>
+          </>
+        ) : null}
+      </div>
+
+      <div style={actionBarStyle}>
+        <button type="button" style={buttonStyle} disabled={saving || !dirty} onClick={() => void save()}>{saving ? '保存中…' : '保存'}</button>
+        <span role="status" style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
+          {message !== '' ? message : dirty ? '有未保存的修改' : ''}
+        </span>
+        <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>保存会一起写入两个后端与通用设置</span>
+      </div>
+
+      <details style={footerStyle}>
+        <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>关于与致谢（静态说明，不随保存写入）</summary>
+        <p style={{ margin: '8px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+          DeepSeek Harness 提供宿主与插件 API，Oh My Pi 与 OpenCode 提供外部后端；dsh-ccgui 的旧会话模型与迁移兼容性、dsh-acp-adapter 与 dsh-pi-agent 的 ACP 接入设计均为重要参考。
+        </p>
+        <p style={{ margin: '6px 0 0', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+          与 CCGUI 等插件不共存：CCGUI 的 cli-* 旧会话默认由本插件接管，无需配置；检测到路由冲突时会在配置页顶部提示，请禁用冲突插件后重启，旧会话才能由本插件接管。
+        </p>
+      </details>
+
+      {confirm === undefined ? null : (
+        <ConfirmDialog state={confirm} busy={confirmBusy} onBusy={setConfirmBusy} onClose={() => setConfirm(undefined)} />
+      )}
+    </div>
+  )
+}
+
+export const inject = ['slots', 'configForms', 'sessions', 'modelDirectories'] as const
+
+export function apply(ctx: Context): void {
+  const bridge = ctx as unknown as BridgeClientContext
+  const scope = bridge.configForms.get(NAMESPACE)
+  const control = makeControlPanel(scope)
+  const panel = {
+    read: async (): Promise<BridgeSettings> => {
+      const snapshot = scope.getSnapshot()
+      if (snapshot.value === undefined) throw new Error(snapshot.status === 'ready' ? '配置为空' : '配置尚未就绪')
+      return snapshot.value
+    },
+    write: async (value: BridgeSettings): Promise<void> => {
+      const snapshot = scope.getSnapshot()
+      await scope.mutate([
+        { op: 'set', path: ['omp', 'enabled'], value: value.omp.enabled },
+        { op: 'set', path: ['omp', 'command'], value: value.omp.command },
+        { op: 'set', path: ['omp', 'cwd'], value: value.omp.cwd },
+        { op: 'set', path: ['omp', 'overlayPath'], value: value.omp.overlayPath },
+        { op: 'set', path: ['omp', 'sessionsDir'], value: value.omp.sessionsDir },
+        { op: 'set', path: ['omp', 'update'], value: value.omp.update },
+        { op: 'set', path: ['opencode', 'enabled'], value: value.opencode.enabled },
+        { op: 'set', path: ['opencode', 'command'], value: value.opencode.command },
+        { op: 'set', path: ['opencode', 'cwd'], value: value.opencode.cwd },
+        { op: 'set', path: ['opencode', 'dataDir'], value: value.opencode.dataDir },
+        { op: 'set', path: ['opencode', 'update'], value: value.opencode.update },
+        { op: 'set', path: ['tools', 'enabled'], value: value.tools.enabled },
+        { op: 'set', path: ['tools', 'allow'], value: value.tools.allow },
+      ], snapshot.revision)
+    },
+  }
+  const services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike } = {
+    sessions: bridge.sessions,
+    modelDirectories: bridge.modelDirectories,
+  }
+
+  bridge.slots.inject('plugins.bundle.config', () => bridge.slots.register({
+    name: 'plugins.bundle.config',
+    key: 'dsh-tianque-backend-bridge',
+    inject: () => ({ panel, control, services }),
+  }, ConfigSection))
+
+  bridge.slots.inject('settings.section', () => bridge.slots.register({
+    name: 'settings.section',
+    id: 'tianque-backend-bridge',
+    order: 50,
+    label: () => '后端配置',
+    inject: () => ({ panel, control, services }),
+  }, ConfigSection))
+
+  bridge.slots.inject('conversation.session.header.utilities', () => bridge.slots.register({
+    name: 'conversation.session.header.utilities',
+    id: 'tianque-backend-badge',
+    order: 60,
+  }, BackendBadge))
+
+  bridge.slots.inject('conversation.input.left', () => bridge.slots.register({
+    name: 'conversation.input.left',
+    id: 'tianque-backend-badge-input',
+    order: 80,
+  }, BackendBadge))
+
+  const sessions = bridge.sessions
+  if (sessions !== undefined) {
+    bridge.slots.inject('sidebar.session.row.leading', () => bridge.slots.register({
+      name: 'sidebar.session.row.leading',
+      id: 'tianque-backend-session-mark',
+      order: 20,
+      inject: () => ({ sessions }),
+    }, SessionBackendMark))
+  }
+
+  const modelDirectories = bridge.modelDirectories
+  if (modelDirectories !== undefined) {
+    const original = modelDirectories.directoryFor
+    const patched = (sessionId: string) =>
+      wrapModelDirectory(original.call(modelDirectories, sessionId), sessionId, sessions)
+    modelDirectories.directoryFor = patched
+    bridge.effect(() => () => {
+      if (modelDirectories.directoryFor === patched) modelDirectories.directoryFor = original
+    }, 'tianque-backend-bridge: model directory lock')
+  }
+
+  // uiWorkspace 是可选依赖（旧版宿主可能缺失）：拿到后补进 services 引用。
+  bridge.inject(['uiWorkspace'], child => {
+    services.uiWorkspace = child.uiWorkspace
+  })
+
+  bridge.inject(['sidebarRightTabs', 'slots'], child => {
+    const tabs = child.sidebarRightTabs
+    if (tabs === undefined) return
+    child.effect(() => {
+      tabs.register({
+        id: BACKEND_TAB_ID,
+        kind: BACKEND_TAB_KIND,
+        title: () => '后端',
+        guide: [{ id: 'open', order: 60, title: () => '后端', description: () => '查看当前会话使用的底层 Agent 与模型' }],
+      })
+    }, 'tianque-backend-bridge: backend tab type')
+    child.slots.inject('sidebar.right.pane.tab', () => child.slots.register({
+      name: 'sidebar.right.pane.tab',
+      key: BACKEND_TAB_ID,
+      inject: (sessionId: string) => ({ sessionId }),
+    }, BackendSidebarCard))
+    child.slots.inject('sidebar.right.pane.tab.title', () => child.slots.register({
+      name: 'sidebar.right.pane.tab.title',
+      key: BACKEND_TAB_ID,
+    }, BackendTabTitle))
+  })
+}

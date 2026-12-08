@@ -1,0 +1,4 @@
+- insert:
+    - id: tianque-backend-bridge
+      name: dsh-tianque-backend-bridge
+      config: {}

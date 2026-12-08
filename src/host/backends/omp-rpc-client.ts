@@ -1,0 +1,462 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { randomUUID } from 'node:crypto'
+import type {
+  BackendContextUsage,
+  BackendEvent,
+  BackendEventFailure,
+  BackendModel,
+  BackendPermissionRequest,
+  BackendUsage,
+} from '../backend/types.js'
+import { bridgeTeardownFailure } from '../backend/types.js'
+
+export interface OmpRpcClientOptions {
+  command?: string
+  args?: string[]
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  startTimeoutMs?: number
+  ephemeral?: boolean
+  spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess
+  onStderr?: (line: string) => void
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+}
+
+interface ChunkBuffer {
+  parts: Buffer[]
+  count: number
+  byteLength: number
+}
+
+export type OmpExtensionUiResponse =
+  | { type: 'extension_ui_response'; id: string; value: string }
+  | { type: 'extension_ui_response'; id: string; confirmed: boolean }
+  | { type: 'extension_ui_response'; id: string; cancelled: true; timedOut?: boolean }
+
+const APPROVAL_OPTION_NAMES = new Set([
+  'allow once',
+  'always allow',
+  'approve once',
+  'approve for this session',
+  'reject',
+  'deny',
+])
+
+function backendEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const next = { ...(env ?? process.env) }
+  delete next.ELECTRON_RUN_AS_NODE
+  delete next.ELECTRON_NO_ATTACH_CONSOLE
+  return next
+}
+
+export function isOmpApprovalFrame(frame: Record<string, unknown>): boolean {
+  if (frame.type !== 'extension_ui_request') return false
+  const title = typeof frame.title === 'string' ? frame.title.toLowerCase() : ''
+  if (title.includes('allow tool') || title.includes('approval') || title.includes('permission')) return true
+  const options = Array.isArray(frame.options) ? frame.options : []
+  return options.some(option => typeof option === 'string' && APPROVAL_OPTION_NAMES.has(option.trim().toLowerCase()))
+}
+
+export function ompPermissionRequest(frame: Record<string, unknown>, sessionId: string): BackendPermissionRequest {
+  const title = typeof frame.title === 'string' ? frame.title : 'OMP approval'
+  const options = Array.isArray(frame.options) ? frame.options : []
+  return {
+    id: String(frame.id ?? randomUUID()),
+    sessionId,
+    toolName: title.replace(/^allow tool:\s*/i, '').trim() || 'unknown',
+    title,
+    description: typeof frame.message === 'string' ? frame.message : undefined,
+    options: options.flatMap((option, index) => {
+      if (typeof option !== 'string') return []
+      const normalized = option.trim().toLowerCase()
+      const kind = normalized.includes('always') || normalized.includes('session')
+        ? 'allow_always'
+        : normalized.includes('reject') || normalized.includes('deny')
+          ? 'reject_once'
+          : 'allow_once'
+      return [{ id: String(index), name: option, kind } as const]
+    }),
+    raw: frame,
+  }
+}
+
+class AsyncQueue<T> implements AsyncIterable<T> {
+  private values: T[] = []
+  private waiters: Array<{ resolve: (value: IteratorResult<T>) => void; reject: (error: Error) => void }> = []
+  private closed = false
+  private failure: Error | undefined
+
+  push(value: T): void {
+    if (this.closed) return
+    const waiter = this.waiters.shift()
+    if (waiter !== undefined) waiter.resolve({ value, done: false })
+    else this.values.push(value)
+  }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    for (const waiter of this.waiters.splice(0)) waiter.resolve({ value: undefined, done: true })
+  }
+
+  fail(error: Error): void {
+    if (this.closed) return
+    this.failure = error
+    this.closed = true
+    for (const waiter of this.waiters.splice(0)) waiter.reject(error)
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return {
+      next: async (): Promise<IteratorResult<T>> => {
+        if (this.values.length > 0) return { value: this.values.shift()!, done: false }
+        if (this.failure !== undefined) throw this.failure
+        if (this.closed) return { value: undefined, done: true }
+        return await new Promise<IteratorResult<T>>((resolve, reject) => {
+          this.waiters.push({ resolve, reject })
+        })
+      },
+    }
+  }
+}
+
+export class OmpRpcClient extends EventEmitter {
+  private readonly proc: ChildProcess
+  private readonly pending = new Map<string, PendingRequest>()
+  private readonly chunks = new Map<string, ChunkBuffer>()
+  private readonly stderr: string[] = []
+  private buffer = ''
+  private closed = false
+  private activePrompt: ((failure: BackendEventFailure) => void) | undefined
+  private nextId = 0
+  private protocolVersion = 1
+  private readonly readyPromise: Promise<void>
+  private readonly exitPromise: Promise<void>
+  private resolveReady!: () => void
+  private rejectReady!: (error: Error) => void
+
+  constructor(private readonly options: OmpRpcClientOptions) {
+    super()
+    const spawner = options.spawn ?? spawn
+    this.proc = spawner(options.command ?? 'omp', options.args ?? ['--mode', 'rpc-ui', ...(options.ephemeral === true ? ['--no-session'] : [])], {
+      cwd: options.cwd,
+      env: backendEnv(options.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve
+      this.rejectReady = reject
+    })
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.proc.once('exit', () => resolve())
+    })
+    this.proc.stdout?.setEncoding('utf8')
+    this.proc.stdout?.on('data', chunk => this.onData(chunk))
+    this.proc.stderr?.setEncoding('utf8')
+    this.proc.stderr?.on('data', chunk => {
+      const text = chunk.toString()
+      this.stderr.push(text)
+      if (this.stderr.length > 100) this.stderr.shift()
+      for (const line of text.split(/\r?\n/)) if (line.trim() !== '') this.options.onStderr?.(line)
+    })
+    this.proc.once('error', error => {
+      this.closed = true
+      this.rejectReady(error)
+      for (const request of this.pending.values()) request.reject(error)
+      this.pending.clear()
+    })
+    this.proc.once('exit', code => {
+      this.closed = true
+      const error = new Error(`omp exited with code ${String(code)}`)
+      this.rejectReady(error)
+      for (const request of this.pending.values()) request.reject(error)
+      this.pending.clear()
+    })
+  }
+
+  async start(): Promise<void> {
+    const timeout = setTimeout(() => {
+      this.rejectReady(new Error('omp RPC ready timeout'))
+    }, this.options.startTimeoutMs ?? 120_000)
+    try {
+      await this.readyPromise
+      await this.request('negotiate_protocol', { protocolVersion: 2 })
+      this.protocolVersion = 2
+      await this.request('set_subagent_subscription', { level: 'progress' }).catch(() => undefined)
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  get stderrTail(): string {
+    return this.stderr.join('').slice(-4000)
+  }
+
+  private onData(chunk: string): void {
+    this.buffer += chunk
+    let index: number
+    while ((index = this.buffer.indexOf('\n')) !== -1) {
+      const line = this.buffer.slice(0, index)
+      this.buffer = this.buffer.slice(index + 1)
+      if (line.trim() === '') continue
+      let frame: Record<string, unknown>
+      try {
+        frame = JSON.parse(line) as Record<string, unknown>
+      } catch {
+        this.options.onStderr?.(`invalid omp RPC JSON: ${line.slice(0, 200)}`)
+        continue
+      }
+      this.dispatch(frame)
+    }
+  }
+
+  private dispatch(frame: Record<string, unknown>): void {
+    if (frame.type === 'ready') {
+      this.resolveReady()
+      return
+    }
+    if (frame.type === 'rpc_chunk') {
+      this.acceptChunk(frame)
+      return
+    }
+    if (frame.type === 'response') {
+      const id = typeof frame.id === 'string' ? frame.id : undefined
+      const request = id === undefined ? undefined : this.pending.get(id)
+      if (request !== undefined && id !== undefined) {
+        this.pending.delete(id)
+        if (frame.success === false) request.reject(new Error(String(frame.error ?? 'omp RPC command failed')))
+        else request.resolve(frame.data)
+      }
+      this.emit('frame', frame)
+      return
+    }
+    this.emit('frame', frame)
+    if (frame.type === 'extension_ui_request') {
+      if (!isOmpApprovalFrame(frame)) void this.autoExtensionUi(frame)
+    } else if (frame.type === 'host_tool_call') {
+      this.sendRaw({ type: 'host_tool_result', id: frame.id, isError: true, result: { content: [{ type: 'text', text: 'DSH host tools are not enabled' }] } })
+    } else if (frame.type === 'host_uri_request') {
+      this.sendRaw({ type: 'host_uri_result', id: frame.id, isError: true, error: 'DSH host URI schemes are not enabled' })
+    }
+  }
+
+  private acceptChunk(frame: Record<string, unknown>): void {
+    const chunkId = typeof frame.chunkId === 'string' ? frame.chunkId : ''
+    const index = typeof frame.index === 'number' ? frame.index : -1
+    const count = typeof frame.count === 'number' ? frame.count : -1
+    const byteLength = typeof frame.byteLength === 'number' ? frame.byteLength : -1
+    const data = typeof frame.data === 'string' ? frame.data : ''
+    if (chunkId === '' || index < 0 || count < 1 || byteLength < 0) return
+    let buffer = this.chunks.get(chunkId)
+    if (buffer === undefined) {
+      buffer = { parts: [], count, byteLength }
+      this.chunks.set(chunkId, buffer)
+    }
+    if (buffer.count !== count || buffer.byteLength !== byteLength || index !== buffer.parts.length) {
+      this.chunks.delete(chunkId)
+      return
+    }
+    buffer.parts.push(Buffer.from(data, 'base64'))
+    if (buffer.parts.length !== count) return
+    this.chunks.delete(chunkId)
+    const bytes = Buffer.concat(buffer.parts)
+    if (bytes.length !== buffer.byteLength) return
+    try {
+      const parsed = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>
+      this.dispatch(parsed)
+    } catch {
+      this.options.onStderr?.('invalid reassembled omp RPC frame')
+    }
+  }
+
+  private async autoExtensionUi(frame: Record<string, unknown>): Promise<void> {
+    const method = frame.method
+    if (method === 'select' || method === 'confirm' || method === 'input' || method === 'editor') {
+      this.sendRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true })
+    }
+  }
+
+  private sendRaw(frame: Record<string, unknown>): void {
+    if (this.closed) return
+    this.proc.stdin?.write(`${JSON.stringify(frame)}\n`)
+  }
+
+  request(type: string, fields: Record<string, unknown> = {}): Promise<unknown> {
+    if (this.closed) return Promise.reject(new Error('omp RPC client is closed'))
+    const id = typeof fields.id === 'string' ? fields.id : `cmd-${++this.nextId}`
+    const { id: _id, ...payload } = fields
+    return new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.sendRaw({ id, type, ...payload })
+    })
+  }
+
+  respondExtensionUi(id: string, response: OmpExtensionUiResponse): void {
+    this.sendRaw(response)
+  }
+
+  async listModels(): Promise<BackendModel[]> {
+    const result = await this.request('get_available_models') as { models?: Array<Record<string, unknown>> }
+    return (result.models ?? []).map(model => ({
+      id: `${String(model.provider)}/${String(model.id)}`,
+      name: String(model.name ?? model.id),
+      provider: String(model.provider),
+      contextWindow: typeof model.contextWindow === 'number' ? model.contextWindow : undefined,
+      reasoning: model.reasoning === true
+        ? { efforts: this.thinkingEfforts(model) }
+        : undefined,
+    }))
+  }
+
+  private thinkingEfforts(model: Record<string, unknown>): Array<{ id: string; name: string }> {
+    const thinking = model.thinking
+    if (thinking !== null && typeof thinking === 'object') {
+      const efforts = (thinking as Record<string, unknown>).efforts
+      if (Array.isArray(efforts)) return efforts.filter((value): value is string => typeof value === 'string').map(value => ({ id: value, name: value }))
+    }
+    return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(value => ({ id: value, name: value }))
+  }
+
+  async setModel(selector: string): Promise<void> {
+    const slash = selector.indexOf('/')
+    if (slash <= 0) throw new Error(`invalid OMP model selector: ${selector}`)
+    await this.request('set_model', { provider: selector.slice(0, slash), modelId: selector.slice(slash + 1) })
+  }
+
+  async setThinking(level: string): Promise<void> {
+    await this.request('set_thinking_level', { level })
+  }
+
+  async setPlanMode(_enabled: boolean): Promise<void> {
+    await this.runLocalCommand('/plan')
+  }
+
+  private async runLocalCommand(command: string): Promise<void> {
+    const id = `local-${++this.nextId}`
+    let completed = false
+    const onFrame = (frame: Record<string, unknown>): void => {
+      if (frame.type === 'prompt_result' && frame.id === id && frame.agentInvoked === false) completed = true
+      if (frame.type === 'response' && frame.id === id) {
+        const data = frame.data
+        if (data !== null && typeof data === 'object' && (data as Record<string, unknown>).agentInvoked === false) completed = true
+      }
+    }
+    this.on('frame', onFrame)
+    try {
+      await this.request('prompt', { message: command, id })
+      if (!completed) await new Promise<void>(resolve => setTimeout(resolve, 100))
+    } finally {
+      this.off('frame', onFrame)
+    }
+  }
+
+  async getUsage(): Promise<BackendUsage | undefined> {
+    const stats = await this.request('get_session_stats') as {
+      tokens?: Record<string, number>
+      cost?: number
+    }
+    if (stats.tokens === undefined) return undefined
+    return {
+      inputTokens: stats.tokens.input,
+      outputTokens: stats.tokens.output,
+      reasoningTokens: stats.tokens.reasoning,
+      cacheReadTokens: stats.tokens.cacheRead,
+      cacheWriteTokens: stats.tokens.cacheWrite,
+      totalTokens: stats.tokens.total,
+      cost: typeof stats.cost === 'number' ? { amount: stats.cost, currency: 'USD' } : undefined,
+    }
+  }
+
+  async getContextUsage(): Promise<BackendContextUsage | undefined> {
+    const state = await this.request('get_state') as { contextUsage?: { tokens?: number; contextWindow?: number; percent?: number } }
+    const usage = state.contextUsage
+    if (usage?.tokens === undefined || usage.contextWindow === undefined) return undefined
+    return {
+      used: usage.tokens,
+      size: usage.contextWindow,
+      percent: usage.percent ?? (usage.tokens / usage.contextWindow) * 100,
+    }
+  }
+
+  async *prompt(text: string, images: Array<{ data: string; mimeType: string }>, signal: AbortSignal, sessionId: string): AsyncIterable<BackendEvent> {
+    const queue = new AsyncQueue<BackendEvent>()
+    const id = `prompt-${++this.nextId}`
+    let finished = false
+    const finish = (stopReason: string, failure?: BackendEventFailure): void => {
+      if (finished) return
+      finished = true
+      queue.push({ type: 'complete', stopReason, ...(failure === undefined ? {} : { failure }) })
+      queue.close()
+    }
+    const onFrame = (frame: Record<string, unknown>): void => {
+      if (frame.type === 'message_update') {
+        const event = frame.assistantMessageEvent
+        if (event !== null && typeof event === 'object') {
+          const update = event as Record<string, unknown>
+          if (update.type === 'text_delta' && typeof update.delta === 'string') queue.push({ type: 'text-delta', text: update.delta })
+          if (update.type === 'thinking_delta' && typeof update.delta === 'string') queue.push({ type: 'reasoning-delta', text: update.delta })
+        }
+      } else if (frame.type === 'tool_execution_start') {
+        queue.push({ type: 'tool-call', callId: String(frame.toolCallId), name: String(frame.toolName), arguments: frame.args, title: typeof frame.intent === 'string' ? frame.intent : undefined })
+      } else if (frame.type === 'tool_execution_update') {
+        queue.push({ type: 'tool-update', callId: String(frame.toolCallId), result: frame.partialResult })
+      } else if (frame.type === 'tool_execution_end') {
+        queue.push({ type: 'tool-result', callId: String(frame.toolCallId), result: frame.result, isError: frame.isError === true })
+      } else if (frame.type === 'extension_ui_request' && isOmpApprovalFrame(frame)) {
+        queue.push({ type: 'permission', request: ompPermissionRequest(frame, sessionId) })
+      } else if (frame.type === 'subagent_lifecycle' || frame.type === 'subagent_progress' || frame.type === 'subagent_event') {
+        queue.push({ type: 'subagent', subagent: frame })
+      } else if (frame.type === 'agent_end' && frame.isTerminal !== false) {
+        finish('completed')
+      } else if (frame.type === 'prompt_result' && frame.id === id && frame.agentInvoked === false) {
+        finish('completed')
+      } else if (frame.type === 'response' && frame.id === id && frame.success === false) {
+        queue.fail(new Error(String(frame.error ?? 'omp prompt failed')))
+      } else if (frame.type === 'extension_error') {
+        queue.push({ type: 'error', message: String(frame.error ?? 'omp extension error') })
+      }
+    }
+    const onAbort = (): void => {
+      void this.request('abort').catch(() => undefined)
+      finish('cancelled')
+    }
+    this.on('frame', onFrame)
+    this.activePrompt = failure => finish('error', failure)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    void this.request('prompt', { message: text, images: images.map(image => ({ type: 'image', data: image.data, mimeType: image.mimeType })), id })
+      .then(result => {
+        if (result !== null && typeof result === 'object' && (result as Record<string, unknown>).agentInvoked === false) finish('completed')
+      })
+      .catch(error => queue.fail(error instanceof Error ? error : new Error(String(error))))
+    try {
+      yield* queue
+    } finally {
+      this.activePrompt = undefined
+      signal.removeEventListener('abort', onAbort)
+      this.off('frame', onFrame)
+    }
+  }
+
+  async cancel(): Promise<void> {
+    await this.request('abort').catch(() => undefined)
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    // 插件重载/卸载会直接关掉 RPC，进行中的 prompt 需要一条可读失败，否则界面会一直等。
+    const active = this.activePrompt
+    this.activePrompt = undefined
+    active?.(bridgeTeardownFailure())
+    this.proc.stdin?.end()
+    await Promise.race([this.exitPromise, new Promise<void>(resolve => setTimeout(resolve, 3000))])
+    if (this.proc.exitCode === null) this.proc.kill('SIGTERM')
+  }
+}
