@@ -21,6 +21,55 @@ interface ExposedTool {
   readonly definition: unknown
 }
 
+/** 步骤选型：DSH 0.2.3+ 解析条件工具时需要它。 */
+export interface ToolModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+interface ResolvedToolSetLike {
+  dispose?: () => void
+}
+
+/**
+ * DSH 工具服务的兼容视图。
+ * - 0.2.2：`ctx.get('tools').executable(name, agent)`
+ * - 0.2.3+：`ctx.tools.executable(name, agent, toolSet)`，条件工具还需要先 `resolve`
+ *   （升级指南：A custom executor ... looks up each call with ctx.tools.executable(name, agent, toolSet)）
+ */
+interface ToolsFacade {
+  executable?: (name: string, scope?: unknown, toolSet?: unknown) => unknown
+  get?: (name: string, scope?: unknown, toolSet?: unknown) => unknown
+  resolve?: (context: { agent: unknown; modelSelection: ToolModelSelection; signal: AbortSignal }) => Promise<unknown>
+  execute?: (input: Record<string, unknown>) => Promise<{ results: Array<{ result: unknown }> }>
+}
+
+/** 取工具服务：新版是 `ctx.tools` 属性，旧版走 `ctx.get('tools')`；两者都拿不到就返回 undefined。 */
+function toolsFacade(ctx: Context): ToolsFacade | undefined {
+  const direct = (ctx as unknown as { tools?: ToolsFacade }).tools
+  if (direct !== undefined && typeof direct === 'object') return direct
+  try {
+    const legacy = ctx.get('tools', false) as ToolsFacade | undefined
+    return legacy !== undefined && typeof legacy === 'object' ? legacy : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 取工具定义：新版优先 `executable`（带 toolSet），旧版只有两参。 */
+function lookupDefinition(tools: ToolsFacade, name: string, agent: unknown, toolSet?: ResolvedToolSetLike): unknown {
+  const lookup = typeof tools.executable === 'function' ? tools.executable : tools.get
+  if (typeof lookup !== 'function') return undefined
+  try {
+    return toolSet === undefined
+      ? lookup.call(tools, name, agent)
+      : lookup.call(tools, name, agent, toolSet)
+  } catch {
+    return undefined
+  }
+}
+
 interface BridgeContent {
   type: 'text'
   text: string
@@ -39,6 +88,8 @@ export class DshToolBridge {
   private extensionPath: string | undefined
   private readonly lifetime = new AbortController()
   private readonly tools = new Map<string, ExposedTool>()
+  /** 当前步骤的选型（0.2.3+ 解析条件工具用）。 */
+  private modelSelection: ToolModelSelection | undefined
   private readonly transports = new Map<string, { server: Server; transport: NodeStreamableHTTPServerTransport }>()
 
   constructor(private readonly options: DshToolBridgeOptions) {}
@@ -55,18 +106,27 @@ export class DshToolBridge {
     return this.tools.has(name)
   }
 
-  updateSchemas(agent: Agent, schemas: readonly ToolSchema[] | undefined): void {
+  updateSchemas(agent: Agent, schemas: readonly ToolSchema[] | undefined, modelSelection?: ToolModelSelection): void {
     this.tools.clear()
+    if (modelSelection !== undefined) this.modelSelection = modelSelection
     if (schemas === undefined) return
-    const tools = this.options.ctx.get('tools', false) as
-      | { executable(name: string, scope?: unknown): unknown }
-      | undefined
-    if (tools === undefined) return
+    const tools = toolsFacade(this.options.ctx)
+    if (tools === undefined) {
+      // 工具服务不可用（版本差异/未注入）：工具桥降级为「不暴露工具」，不影响本轮对话。
+      this.options.onDebug?.('tool bridge unavailable: DSH tools service not found')
+      return
+    }
+    const canLookup = typeof tools.executable === 'function' || typeof tools.get === 'function'
+    if (!canLookup) {
+      this.options.onDebug?.('tool bridge unavailable: DSH tools service has no executable/get')
+      return
+    }
     const seen = new Set<string>()
     for (const schema of schemas) {
       if (!this.options.allow.includes(schema.name) || seen.has(schema.name)) continue
-      const definition = tools.executable(schema.name, agent)
-      if (definition === undefined) continue
+      // schemas 来自本轮请求（已由 DSH 按当前步骤放行）；这里只做一次可见性探测，
+      // 拿不到定义也保留 schema：条件工具在无 toolSet 时查不到是正常现象。
+      const definition = lookupDefinition(tools, schema.name, agent)
       seen.add(schema.name)
       this.tools.set(schema.name, { schema, definition })
     }
@@ -78,11 +138,9 @@ export class DshToolBridge {
     const agents = this.options.ctx.get('agents', false) as
       | { get(id: string): Agent | undefined; withInitiator<T>(agent: Agent, operation: () => T): T }
       | undefined
-    const tools = this.options.ctx.get('tools', false) as
-      | { execute(input: Record<string, unknown>): Promise<{ results: Array<{ result: unknown }> }> }
-      | undefined
+    const tools = toolsFacade(this.options.ctx)
     const agent = agents?.get(this.options.sessionId)
-    if (exposed === undefined || agents === undefined || tools === undefined || agent === undefined) {
+    if (exposed === undefined || agents === undefined || tools === undefined || tools.execute === undefined || agent === undefined) {
       return { isError: true, content: [{ type: 'text', text: 'DSH tool is unavailable for this session.' }] }
     }
     const call: ToolCallBlock = {
@@ -91,12 +149,22 @@ export class DshToolBridge {
       name,
       arguments: JSON.stringify(args ?? {}),
     }
+    // 0.2.3+ 的条件工具必须先按步骤选型解析出 toolSet；旧版没有 resolve，直接跳过。
+    let toolSet: ResolvedToolSetLike | undefined
+    if (typeof tools.resolve === 'function' && this.modelSelection !== undefined) {
+      try {
+        toolSet = await tools.resolve({ agent, modelSelection: this.modelSelection, signal }) as ResolvedToolSetLike | undefined
+      } catch (error) {
+        this.options.onDebug?.(`tool set resolve failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     try {
       const batch = await agents.withInitiator(agent, () =>
-        tools.execute({
+        tools.execute!({
           calls: [call],
           agent,
           signal,
+          ...(toolSet === undefined ? {} : { toolSet }),
         }),
       )
       const result = batch.results[0]?.result as
@@ -117,6 +185,12 @@ export class DshToolBridge {
       return {
         isError: true,
         content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+      }
+    } finally {
+      try {
+        toolSet?.dispose?.()
+      } catch {
+        // 释放失败不影响调用结果。
       }
     }
   }

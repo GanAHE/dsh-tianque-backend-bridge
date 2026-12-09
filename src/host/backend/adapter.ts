@@ -24,7 +24,7 @@ import { recordEvent } from '../diagnostics.js'
 import { PermissionBridge } from './permission-bridge.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
-import { DshToolBridge } from '../tools/dsh-tool-bridge.js'
+import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
 
 function debug(line: string): void {
   if (process.env.TIANQUE_BRIDGE_DEBUG !== '1') return
@@ -94,7 +94,11 @@ export class BackendAdapter extends LlmAdapter {
     await bridge?.dispose()
   }
 
-  private async toolBridgeFor(agent: Agent, schemas: GenerateOptions['tools']): Promise<DshToolBridge | undefined> {
+  private async toolBridgeFor(
+    agent: Agent,
+    schemas: GenerateOptions['tools'],
+    modelSelection?: ToolModelSelection,
+  ): Promise<DshToolBridge | undefined> {
     const settings = this.options.tools
     if (settings?.enabled !== true || settings.allow.length === 0 || schemas === undefined) return undefined
     const sessionId = String(agent.id)
@@ -109,7 +113,7 @@ export class BackendAdapter extends LlmAdapter {
       })
       this.bridges.set(sessionId, bridge)
     }
-    bridge.updateSchemas(agent, schemas)
+    bridge.updateSchemas(agent, schemas, modelSelection)
     if (!bridge.active) {
       try {
         await bridge.start()
@@ -185,7 +189,11 @@ export class BackendAdapter extends LlmAdapter {
         `[tianque-backend-bridge] backend switch ignored: session=${sessionId} requested=${options.provider} → ${requested}, bound=${decision.binding?.backend}, continuing with ${backend}`,
       )
     }
-    const toolBridge = await this.toolBridgeFor(agent, options.tools)
+    const toolBridge = await this.toolBridgeFor(agent, options.tools, {
+      provider: options.provider,
+      model: options.model,
+      ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
+    })
     // 切换请求被忽略时沿用已绑定后端上次实际使用的模型/强度，避免跨后端的模型 id 打到错误后端。
     const boundModel = decision.binding?.model
     const model = decision.fallback && boundModel !== undefined && boundModel !== '' && boundModel !== 'native'

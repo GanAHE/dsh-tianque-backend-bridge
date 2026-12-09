@@ -1,0 +1,114 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DshToolBridge } from '../lib/types/host/tools/dsh-tool-bridge.js'
+
+const agent = { id: 'session-1' }
+const schema = { name: 'read', description: 'read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }
+
+const agentsService = {
+  get: id => (id === 'session-1' ? agent : undefined),
+  withInitiator: (_agent, operation) => operation(),
+}
+
+/** DSH 0.2.3+：服务在 ctx.tools 上，executable(name, agent, toolSet)，条件工具先 resolve。 */
+function modernCtx ({ onExecute, onResolve, onLookup } = {}) {
+  const toolSet = { disposed: 0, dispose () { this.disposed += 1 } }
+  return {
+    tools: {
+      executable (name, scope, resolved) {
+        onLookup?.({ name, scope, resolved })
+        return name === 'read' ? { name } : undefined
+      },
+      async resolve (context) {
+        onResolve?.(context)
+        return toolSet
+      },
+      async execute (input) {
+        onExecute?.(input)
+        return { results: [{ result: { content: [{ type: 'text', text: 'ok' }] } }] }
+      },
+    },
+    toolSet,
+    get: name => (name === 'agents' ? agentsService : undefined),
+  }
+}
+
+/** DSH 0.2.2：只有 ctx.get('tools')，executable 两参，execute 没有 toolSet。 */
+function legacyCtx ({ onExecute } = {}) {
+  return {
+    get: name => {
+      if (name === 'agents') return agentsService
+      if (name === 'tools') {
+        return {
+          executable: (toolName) => (toolName === 'read' ? { name: toolName } : undefined),
+          async execute (input) {
+            onExecute?.(input)
+            return { results: [{ result: { content: [{ type: 'text', text: 'legacy-ok' }] } }] }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+}
+
+const bridge = ctx => new DshToolBridge({ ctx, sessionId: 'session-1', allow: ['read'] })
+const selection = { provider: 'tianque-opencode', model: 'laptop/deepseek-v4.1-flash-1017', reasoningEffort: 'max' }
+
+test('new core: resolves a tool set per call and executes with it', async () => {
+  let executed
+  let resolved
+  const ctx = modernCtx({ onExecute: input => { executed = input }, onResolve: context => { resolved = context } })
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+  assert.equal(tool.hasTool('read'), true)
+
+  const result = await tool.executeTool('read', { path: 'a' }, new AbortController().signal)
+
+  assert.deepEqual(resolved.modelSelection, selection)
+  assert.equal(executed.toolSet, ctx.toolSet)
+  assert.equal(ctx.toolSet.disposed, 1, 'tool set is disposed after the batch')
+  assert.equal(result.isError, false)
+  assert.equal(result.content[0].text, 'ok')
+})
+
+test('old core: still uses ctx.get(tools) with the two-argument lookup', async () => {
+  let executed
+  const ctx = legacyCtx({ onExecute: input => { executed = input } })
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+  assert.equal(tool.hasTool('read'), true)
+
+  const result = await tool.executeTool('read', {}, new AbortController().signal)
+
+  assert.equal(executed.toolSet, undefined)
+  assert.equal(result.content[0].text, 'legacy-ok')
+})
+
+test('a tools object without executable does not throw during schema sync', () => {
+  const ctx = { get: name => (name === 'agents' ? agentsService : name === 'tools' ? {} : undefined) }
+  const tool = bridge(ctx)
+  assert.doesNotThrow(() => tool.updateSchemas(agent, [schema], selection))
+  assert.equal(tool.hasTool('read'), false)
+})
+
+test('a missing tools service degrades to an error result instead of failing the turn', async () => {
+  const ctx = { get: name => (name === 'agents' ? agentsService : undefined) }
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+  const result = await tool.executeTool('read', {}, new AbortController().signal)
+  assert.equal(result.isError, true)
+})
+
+test('a rejected tool set still executes the batch without admission', async () => {
+  let executed
+  const ctx = modernCtx({ onExecute: input => { executed = input } })
+  ctx.tools.resolve = async () => { throw new Error('tool activation failed') }
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+
+  const result = await tool.executeTool('read', {}, new AbortController().signal)
+
+  assert.equal(executed.toolSet, undefined)
+  assert.equal(result.isError, false)
+})

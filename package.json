@@ -1,6 +1,6 @@
 {
   "name": "dsh-tianque-backend-bridge",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "description": "Bridge DeepSeek Harness sessions to fixed external backends such as Oh My Pi and OpenCode while keeping the native DSH UI.",
   "license": "MIT",
   "author": "GanAHE",

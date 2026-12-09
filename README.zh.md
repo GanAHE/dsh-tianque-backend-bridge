@@ -10,7 +10,7 @@
 
 ## 状态
 
-当前为 `0.0.8` beta。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
+当前为 `0.0.9` beta。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
 
 建议验证环境：DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
 
@@ -34,8 +34,8 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 
 | 文件 | 大小 | 用途 |
 |---|---|---|
-| `dsh-tianque-backend-bridge-0.0.8.tgz` | ~0.9 MB | 标准 npm 包，**推荐**（依赖由 pnpm 解析） |
-| `dsh-tianque-backend-bridge-0.0.8-portable.zip` | ~6 MB | 自包含运行时依赖，用于离线/无网络环境 |
+| `dsh-tianque-backend-bridge-0.0.9.tgz` | ~0.9 MB | 标准 npm 包，**推荐**（依赖由 pnpm 解析） |
+| `dsh-tianque-backend-bridge-0.0.9-portable.zip` | ~6 MB | 自包含运行时依赖，用于离线/无网络环境 |
 
 ### 环境要求
 
@@ -46,7 +46,7 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 ### 方式一：tgz（推荐，已验证）
 
 ```bash
-dsh plugin --profile <name> add <path-to>/dsh-tianque-backend-bridge-0.0.8.tgz
+dsh plugin --profile <name> add <path-to>/dsh-tianque-backend-bridge-0.0.9.tgz
 ```
 
 `pnpm` 会把 `@agentclientprotocol/sdk`、`yaml` 等运行时依赖装进插件自身的 `node_modules`，宿主包则从 `~/.dsh/profiles/node_modules` 解析。
