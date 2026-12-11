@@ -112,3 +112,35 @@ test('a rejected tool set still executes the batch without admission', async () 
   assert.equal(executed.toolSet, undefined)
   assert.equal(result.isError, false)
 })
+test('a throwing ctx.tools guard (missing inject) falls back to ctx.get', async () => {
+  const legacy = {
+    executable: name => (name === 'read' ? { name } : undefined),
+    async execute () {
+      return { results: [{ result: { content: [{ type: 'text', text: 'via-get' }] } }] }
+    },
+  }
+  const ctx = {
+    get (name) {
+      if (name === 'agents') return agentsService
+      if (name === 'tools') return legacy
+      return undefined
+    },
+  }
+  Object.defineProperty(ctx, 'tools', { get () { throw new Error('cannot get property "tools" without inject') } })
+  const tool = bridge(ctx)
+
+  assert.doesNotThrow(() => tool.updateSchemas(agent, [schema], selection))
+  const result = await tool.executeTool('read', {}, new AbortController().signal)
+  assert.equal(result.content[0].text, 'via-get')
+})
+
+test('when both ctx.get and ctx.tools fail, the bridge degrades instead of throwing', async () => {
+  const ctx = { get (name) { return name === 'agents' ? agentsService : undefined } }
+  Object.defineProperty(ctx, 'tools', { get () { throw new Error('cannot get property "tools" without inject') } })
+  const tool = bridge(ctx)
+
+  assert.doesNotThrow(() => tool.updateSchemas(agent, [schema], selection))
+  assert.equal(tool.hasTool('read'), false)
+  const result = await tool.executeTool('read', {}, new AbortController().signal)
+  assert.equal(result.isError, true)
+})

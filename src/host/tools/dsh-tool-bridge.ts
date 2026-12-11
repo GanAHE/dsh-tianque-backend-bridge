@@ -45,16 +45,27 @@ interface ToolsFacade {
   execute?: (input: Record<string, unknown>) => Promise<{ results: Array<{ result: unknown }> }>
 }
 
-/** 取工具服务：新版是 `ctx.tools` 属性，旧版走 `ctx.get('tools')`；两者都拿不到就返回 undefined。 */
+/**
+ * 取工具服务。
+ *
+ * 先走 `ctx.get('tools')`：这是 cordis 的动态访问器，不要求声明 `inject`。
+ * 再退回属性访问 `ctx.tools` —— 未在 `inject` 里声明时 cordis 会抛
+ * `cannot get property "tools" without inject`，所以必须包在 try 里。
+ */
 function toolsFacade(ctx: Context): ToolsFacade | undefined {
-  const direct = (ctx as unknown as { tools?: ToolsFacade }).tools
-  if (direct !== undefined && typeof direct === 'object') return direct
   try {
     const legacy = ctx.get('tools', false) as ToolsFacade | undefined
-    return legacy !== undefined && typeof legacy === 'object' ? legacy : undefined
+    if (legacy !== undefined && typeof legacy === 'object') return legacy
   } catch {
-    return undefined
+    // 极端宿主上 get 也可能抛错，继续尝试属性访问。
   }
+  try {
+    const direct = (ctx as unknown as { tools?: ToolsFacade }).tools
+    if (direct !== undefined && typeof direct === 'object') return direct
+  } catch {
+    // 未声明 inject('tools')：按不可用处理，工具桥降级。
+  }
+  return undefined
 }
 
 /** 取工具定义：新版优先 `executable`（带 toolSet），旧版只有两参。 */

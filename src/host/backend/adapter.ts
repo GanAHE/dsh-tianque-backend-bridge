@@ -189,11 +189,19 @@ export class BackendAdapter extends LlmAdapter {
         `[tianque-backend-bridge] backend switch ignored: session=${sessionId} requested=${options.provider} → ${requested}, bound=${decision.binding?.backend}, continuing with ${backend}`,
       )
     }
-    const toolBridge = await this.toolBridgeFor(agent, options.tools, {
-      provider: options.provider,
-      model: options.model,
-      ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
-    })
+    // 工具桥是辅助能力：DSH 工具 API 变化时最多降级为「不暴露工具」，不允许拖垮整轮。
+    let toolBridge: DshToolBridge | undefined
+    try {
+      toolBridge = await this.toolBridgeFor(agent, options.tools, {
+        provider: options.provider,
+        model: options.model,
+        ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      recordEvent('adapter', `tool bridge unavailable: ${message}`)
+      debug(`tool bridge unavailable: ${message}`)
+    }
     // 切换请求被忽略时沿用已绑定后端上次实际使用的模型/强度，避免跨后端的模型 id 打到错误后端。
     const boundModel = decision.binding?.model
     const model = decision.fallback && boundModel !== undefined && boundModel !== '' && boundModel !== 'native'

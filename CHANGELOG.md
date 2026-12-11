@@ -2,20 +2,22 @@
 
 本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
 
-## 0.0.9 — 2026-12-09
+## 0.0.9 — 2026-12-11
 
 ### 适配 DSH Core 0.2.3-alpha.4 的工具 API
 
 - 0.2.3 把工具服务搬到 `ctx.tools`，解析条件工具改为按当前步骤放行：
   `ctx.tools.executable(name, agent, toolSet)` + `ctx.tools.resolve({ agent, modelSelection, signal })`。
-  旧实现只走 `ctx.get('tools').executable(name, agent)`，在新核心上 `executable` 不是函数，
-  工具桥初始化抛错导致整轮失败。
-- 现在优先使用 `ctx.tools`，退回 `ctx.get('tools')`，并兼容 `executable` / `get` 两种方法名；
-  每次工具调用先 `resolve` 出 toolSet（带当前步骤的 provider/model/effort），执行后 `dispose`。
-- 工具服务缺失或形态不识别时**降级为不暴露工具**，不再抛错中断会话；schema 同步也不再因为
-  查不到定义而丢掉已放行的工具。
+  旧实现只走 `ctx.get('tools').executable(name, agent)`，在新核心上 `executable` 不是函数。
+- 现在优先 `ctx.get('tools')`（cordis 动态访问器，不要求 `inject`）；属性访问 `ctx.tools` 只作
+  兜底并包在 try 里——未在 `inject` 声明时 cordis 会抛
+  `cannot get property "tools" without inject`。同时兼容 `executable` / `get` 两种方法名。
+- 每次工具调用先 `resolve` 出 toolSet（带当前步骤的 provider/model/effort），执行后 `dispose`。
+- 工具服务缺失或形态不识别时**降级为不暴露工具**，不再抛错中断会话；adapter 侧给工具桥
+  整体加了兜底（初始化失败只记事件与 debug 日志，本轮继续）；schema 同步也不再因为查不到
+  定义而丢掉已放行的工具。
 - 新增 `test/tool-bridge-compat.test.mjs`：新核心（三参 + resolve）、旧核心（两参）、
-  服务缺失、resolve 失败四条路径。
+  服务缺失、resolve 失败、守卫抛错回退 `ctx.get`、两者都不可用时降级，共 7 条路径。
 
 ## 0.0.8 — 2026-12-08
 
