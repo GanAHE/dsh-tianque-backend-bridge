@@ -55,6 +55,9 @@ export class BackendAdapter extends LlmAdapter {
   private readonly bridges = new Map<string, DshToolBridge>()
   private readonly sentSkillContext = new Map<string, string>()
   private readonly legacyNotice = new Map<string, string>()
+  private readonly usageRejected = new Set<string>()
+  /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
+  private readonly contextUsed = new Map<string, number>()
   private readonly permissions: PermissionBridge
   private readonly noRetry: ResolvedRetryPolicy
   /** 插件热重载会掐断本轮后端连接；自动重试一次就能接上（新实例会 resume 同一个后端会话）。 */
@@ -79,6 +82,8 @@ export class BackendAdapter extends LlmAdapter {
       const sessionId = String(agent.id)
       this.sentSkillContext.delete(sessionId)
       this.legacyNotice.delete(sessionId)
+      this.usageRejected.delete(sessionId)
+      this.contextUsed.delete(sessionId)
       const provider = this.providers.get(sessionId)
       if (provider !== undefined) {
         this.providers.delete(sessionId)
@@ -209,6 +214,10 @@ export class BackendAdapter extends LlmAdapter {
       : options.model
     const thinking = decision.fallback ? decision.binding?.thinking : options.reasoningEffort
     const provider = await this.providerFor(sessionId, backend, agent, options, model, thinking, toolBridge)
+    // 本轮的模型窗口：用来识别「聚合型 usage」，避免把累计值当成上下文占用。
+    const modelContextWindow = await this.resolveModel(options.provider, model)
+      .then(info => info.context?.contextWindow)
+      .catch(() => undefined)
     const prompt = extractPrompt(options.messages)
     const skillContext = toolBridge?.hasTool('skill') === true ? skillCatalogOf(options.messages) : undefined
     const notice = this.legacyNotice.get(sessionId)
@@ -238,7 +247,23 @@ export class BackendAdapter extends LlmAdapter {
         await provider.handlePermission(event.request)
         continue
       }
-      for (const chunk of translator.push(event)) yield chunk
+      if (event.type === 'context') {
+        this.contextUsed.set(sessionId, event.usage.used)
+        continue
+      }
+      for (const chunk of translator.push(event)) {
+        if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
+          // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
+          const corrected = correctedUsage(chunk.usage, this.contextUsed.get(sessionId))
+          if (!this.usageRejected.has(sessionId)) {
+            this.usageRejected.add(sessionId)
+            recordEvent('adapter', `usage replaced: aggregate ${chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0)} tokens > contextWindow ${String(modelContextWindow)} for ${options.provider}/${model}${corrected === undefined ? ' (dropped)' : ` -> contextUsed ${corrected.inputTokens}`}`)
+          }
+          if (corrected !== undefined) yield { type: 'usage', usage: corrected }
+          continue
+        }
+        yield chunk
+      }
     }
     debug('stream finalize')
     for (const chunk of translator.finalize()) yield chunk
@@ -349,6 +374,34 @@ export class BackendAdapter extends LlmAdapter {
   activeSessionCount(): number {
     return this.providers.size
   }
+}
+
+/**
+ * 后端自报的 usage 往往是「会话累计」或「一轮里多个内部步骤之和」，用它算上下文压力会把
+ * 几百万 token 塞进 262K 的窗口（UI 显示 ~890K / 262K）。超过模型窗口的压力值不可能是
+ * 单次请求的 prompt，直接丢弃这条 usage，让 DSH 退回按请求内容估算。
+ */
+export function usageFitsContext(
+  usage: { inputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number },
+  contextWindow: number | undefined,
+): boolean {
+  if (contextWindow === undefined) return true
+  const pressure = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+  return pressure <= contextWindow
+}
+
+/**
+ * 聚合型 usage 的替代品：后端自己报的上下文占用（opencode 的 usage_update / OMP 的
+ * get_state.contextUsage）才是本次请求真实的 prompt 规模。用它作为 input 上报，
+ * 输出仍保留本轮真实输出量。
+ */
+export function correctedUsage(
+  usage: { outputTokens: number },
+  contextUsed: number | undefined,
+): { inputTokens: number; outputTokens: number; totalTokens: number } | undefined {
+  if (contextUsed === undefined || !Number.isFinite(contextUsed) || contextUsed <= 0) return undefined
+  const input = Math.round(contextUsed)
+  return { inputTokens: input, outputTokens: usage.outputTokens, totalTokens: input + usage.outputTokens }
 }
 
 const LEGACY_RESET_NOTICE = '（CCGUI 旧后端会话无法恢复，已新建一个后端会话；它不记得旧后端侧的历史。）'

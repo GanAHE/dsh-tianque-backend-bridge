@@ -216,11 +216,12 @@ export class OmpBackendProvider implements BackendProvider {
     const before = await client.getUsage().catch(() => undefined)
     yield* client.prompt(input.text, input.images ?? [], input.signal, this.session.id)
     // 本轮可能被插件卸载中断，客户端已关闭；后面只做尽力而为的用量补充。
+    // 先报上下文占用：adapter 用它校正「聚合型 usage」，顺序反了只能用上一轮的值。
+    const context = await client.getContextUsage().catch(() => undefined)
+    if (context !== undefined) yield { type: 'context', usage: context }
     const after = await client.getUsage().catch(() => undefined)
     const usage = deltaUsage(before, after)
     if (usage !== undefined) yield { type: 'usage', usage }
-    const context = await client.getContextUsage().catch(() => undefined)
-    if (context !== undefined) yield { type: 'context', usage: context }
   }
 
   async cancel(): Promise<void> {

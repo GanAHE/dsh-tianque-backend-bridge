@@ -58,10 +58,14 @@ function toTokenUsage(usage: BackendUsage): TokenUsage | undefined {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
   }
-  if (usage.totalTokens !== undefined) result.totalTokens = usage.totalTokens
   if (usage.cacheReadTokens !== undefined) result.cacheReadTokens = usage.cacheReadTokens
   if (usage.cacheWriteTokens !== undefined) result.cacheWriteTokens = usage.cacheWriteTokens
   if (usage.reasoningTokens !== undefined) result.reasoningTokens = usage.reasoningTokens
+  // 后端自报的 total 往往是「会话累计」而不是「本次请求」（opencode / OMP 都是这样），
+  // 直接透传会把 DSH 的上下文压力算成几百万 token。DSH 的契约是 total = 输入 + 缓存读 + 缓存写 + 输出，
+  // 这里按分量重算，绝不透传后端 total。
+  result.totalTokens = usage.inputTokens + usage.outputTokens
+    + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
   return result
 }
 

@@ -180,16 +180,47 @@ function mcpServersOf(options: { mcpServers?: Array<{ name: string; url: string 
   }))
 }
 
+/** ACP 的 usage 是会话累计值（opencode 等），这里只取分量，total 交给翻译层按 DSH 契约重算。 */
 function usageFromResponse(response: unknown): BackendUsage | undefined {
   if (response === null || typeof response !== 'object') return undefined
   const usage = (response as Record<string, unknown>).usage
   if (usage === null || typeof usage !== 'object') return undefined
   const value = usage as Record<string, unknown>
-  return {
-    inputTokens: typeof value.inputTokens === 'number' ? value.inputTokens : undefined,
-    outputTokens: typeof value.outputTokens === 'number' ? value.outputTokens : undefined,
-    totalTokens: typeof value.totalTokens === 'number' ? value.totalTokens : undefined,
+  const counter = (field: string): number | undefined => {
+    const entry = value[field]
+    return typeof entry === 'number' && Number.isFinite(entry) ? entry : undefined
   }
+  const parsed: BackendUsage = {
+    inputTokens: counter('inputTokens'),
+    outputTokens: counter('outputTokens'),
+    reasoningTokens: counter('reasoningTokens'),
+    cacheReadTokens: counter('cacheReadTokens'),
+    cacheWriteTokens: counter('cacheWriteTokens'),
+  }
+  return parsed.inputTokens === undefined || parsed.outputTokens === undefined ? undefined : parsed
+}
+
+const USAGE_FIELDS = ['inputTokens', 'outputTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+
+/**
+ * 把「会话累计 usage」折算成「本次请求 usage」。
+ * 任一计数回退说明后端换了会话，直接返回绝对值。
+ */
+export function requestDeltaUsage(previous: BackendUsage | undefined, next: BackendUsage | undefined): BackendUsage | undefined {
+  if (next === undefined) return undefined
+  if (previous === undefined) return next
+  for (const field of USAGE_FIELDS) {
+    const after = next[field]
+    const before = previous[field]
+    if (after !== undefined && before !== undefined && after < before) return next
+  }
+  const delta: BackendUsage = {}
+  for (const field of USAGE_FIELDS) {
+    const after = next[field]
+    if (after === undefined) continue
+    delta[field] = after - (previous[field] ?? 0)
+  }
+  return delta.inputTokens === undefined || delta.outputTokens === undefined ? undefined : delta
 }
 
 /** 通用 ACP 后端：opencode / claude / kimi / codex / pi / codebuddy 共用一套 client + ndJsonStream + agent.initialize。 */
@@ -203,6 +234,8 @@ export class AcpBackendProvider implements BackendProvider {
   private queue: AsyncQueue<BackendEvent> | undefined
   private readonly permissions = new Map<string, PendingPermission>()
   private usage: BackendUsage | undefined
+  /** 上一次 prompt 响应的累计 usage；用来折算本次请求的增量。 */
+  private lastUsage: BackendUsage | undefined
   private context: BackendContextUsage | undefined
   private modelCache: { at: number; models: BackendModel[] } | undefined
   /**
@@ -384,6 +417,7 @@ export class AcpBackendProvider implements BackendProvider {
       additionalDirectories: options.additionalDirectories,
     })
     debug(`new session ${response.sessionId}`)
+    this.lastUsage = undefined
     this.configOptions = response.configOptions
     const session: BackendSession = {
       id: response.sessionId,
@@ -410,6 +444,7 @@ export class AcpBackendProvider implements BackendProvider {
       mcpServers: this.mcpInjection(options),
     })
     this.configOptions = response.configOptions
+    this.lastUsage = undefined
     const session: BackendSession = {
       id: options.backendSessionId,
       backend: this.id,
@@ -435,7 +470,9 @@ export class AcpBackendProvider implements BackendProvider {
     void responsePromise.then(response => {
       recordEvent('acp', `prompt stop=${response.stopReason} model=${this.session?.model ?? ''} thinking=${this.session?.thinking ?? ''}`)
       debug(`prompt response stop=${response.stopReason}`)
-      const usage = usageFromResponse(response)
+      const cumulative = usageFromResponse(response)
+      const usage = requestDeltaUsage(this.lastUsage, cumulative)
+      this.lastUsage = cumulative
       if (usage !== undefined) {
         this.usage = usage
         queue.push({ type: 'usage', usage })

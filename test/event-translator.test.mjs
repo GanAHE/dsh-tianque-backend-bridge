@@ -30,8 +30,9 @@ test('omits absent usage counters instead of serializing undefined keys', () => 
   translator.push({ type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } })
   translator.push({ type: 'complete', stopReason: 'completed' })
   const usage = translator.finalize().find(chunk => chunk.type === 'usage')
-  assert.deepEqual(usage, { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } })
-  assert.equal(JSON.parse(JSON.stringify(usage)).usage.totalTokens, undefined)
+  // total 由 DSH 契约（输入 + 缓存读 + 缓存写 + 输出）重算，不回落后端自报值。
+  assert.deepEqual(usage, { type: 'usage', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } })
+  assert.equal(JSON.parse(JSON.stringify(usage)).usage.cacheReadTokens, undefined)
 })
 
 test('backend cancellation stays an aborted finish', () => {
