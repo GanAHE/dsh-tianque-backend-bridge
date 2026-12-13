@@ -22,6 +22,7 @@ import { BackendRegistry, BackendSessionStore } from './registry.js'
 import { BackendStreamTranslator } from './event-translator.js'
 import { recordEvent } from '../diagnostics.js'
 import { PermissionBridge } from './permission-bridge.js'
+import { BackendToolJournal } from './tool-journal.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
@@ -59,6 +60,8 @@ export class BackendAdapter extends LlmAdapter {
   /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
   private readonly contextUsed = new Map<string, number>()
   private readonly permissions: PermissionBridge
+  /** 后端工具调用的只读投影：界面显示卡片，DSH 不重复执行。 */
+  private readonly toolJournal: BackendToolJournal
   private readonly noRetry: ResolvedRetryPolicy
   /** 插件热重载会掐断本轮后端连接；自动重试一次就能接上（新实例会 resume 同一个后端会话）。 */
   private readonly reloadRetry: ResolvedRetryPolicy
@@ -71,6 +74,7 @@ export class BackendAdapter extends LlmAdapter {
   ) {
     super()
     this.permissions = new PermissionBridge(ctx)
+    this.toolJournal = new BackendToolJournal(ctx)
     this.noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-tianque-backend-bridge')
     this.reloadRetry = resolveRetryPolicy({
       mode: 'normal',
@@ -251,6 +255,8 @@ export class BackendAdapter extends LlmAdapter {
         this.contextUsed.set(sessionId, event.usage.used)
         continue
       }
+      // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
+      this.toolJournal.record(sessionId, event, { provider: options.provider, model })
       for (const chunk of translator.push(event)) {
         if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
           // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。

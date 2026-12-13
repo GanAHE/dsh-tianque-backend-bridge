@@ -1,0 +1,110 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { BackendToolJournal } from '../lib/types/host/backend/tool-journal.js'
+
+const context = { provider: 'tianque-omp', model: 'laptop/qwen4-max' }
+
+function fakeContext(session) {
+  return {
+    get: name => (name === 'sessions' ? { get: () => session } : undefined),
+  }
+}
+
+function fakeSession({ failAssistant = false } = {}) {
+  const appended = []
+  const session = {
+    log: [
+      { type: 'turn/start', data: { turn: 7 } },
+      { type: 'step/start', data: { turn: 7, step: 1 } },
+    ],
+    appended,
+    append(type, data, opts) {
+      if (type === 'assistant/message' && failAssistant) throw new Error('surface rejected')
+      appended.push({ type, data, opts })
+      return { seq: appended.length - 1 }
+    },
+  }
+  return session
+}
+
+test('projects backend tool calls as an advertised lifecycle', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+
+  journal.record('session-1', {
+    type: 'tool-call',
+    callId: 'call-1',
+    name: 'bash',
+    arguments: { command: 'ls' },
+  }, context)
+  journal.record('session-1', {
+    type: 'tool-result',
+    callId: 'call-1',
+    result: { content: [{ type: 'text', text: 'a.txt' }] },
+  }, context)
+
+  assert.equal(session.appended.length, 3)
+  const [advertise, call, result] = session.appended
+
+  // 1) 先声明：assistant/message 里必须有一个 tool-call 内容块
+  assert.equal(advertise.type, 'assistant/message')
+  assert.equal(advertise.opts.surfaceOp, 'append')
+  const block = advertise.data.message.content[0]
+  assert.equal(block.type, 'tool-call')
+  assert.equal(block.id, 'call-1')
+  assert.equal(block.name, 'bash')
+  assert.equal(typeof block.arguments, 'string')
+  assert.deepEqual(advertise.data.stream, [])
+
+  // 2) 再调用：name / arguments 必须与声明逐字节一致，否则会话校验失败
+  assert.equal(call.type, 'tool/call')
+  assert.equal(call.data.callId, block.id)
+  assert.equal(call.data.name, block.name)
+  assert.equal(call.data.arguments, block.arguments)
+  assert.equal(call.data.turn, 7)
+  assert.equal(call.data.step, 1)
+
+  // 3) 结果：按 callId 关联，surfaceOp append
+  assert.equal(result.type, 'tool/result')
+  assert.equal(result.data.message.toolCallId, 'call-1')
+  assert.equal(result.data.message.content[0].text, 'a.txt')
+  assert.deepEqual(result.opts, { surfaceOp: 'append', sourceEventSeqs: [1] })
+})
+
+test('writes nothing when the advertisement is rejected', () => {
+  const session = fakeSession({ failAssistant: true })
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', {
+    type: 'tool-call',
+    callId: 'call-2',
+    name: 'bash',
+    arguments: { command: 'pwd' },
+  }, context)
+  // 声明失败时绝不能留下无主的 tool/call，否则会话会变成 corrupt
+  assert.equal(session.appended.length, 0)
+})
+
+test('ignores non-tool events and survives a missing session', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'text-delta', text: 'hi' }, context)
+  assert.equal(session.appended.length, 0)
+
+  const orphan = new BackendToolJournal({ get: () => undefined })
+  assert.doesNotThrow(() => orphan.record('session-2', {
+    type: 'tool-call',
+    callId: 'call-9',
+    name: 'read',
+    arguments: {},
+  }, context))
+})
+
+test('clips oversized tool output', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-call', callId: 'call-3', name: 'bash', arguments: {} }, context)
+  journal.record('session-1', { type: 'tool-result', callId: 'call-3', result: 'x'.repeat(10_000) }, context)
+  const text = session.appended[2].data.message.content[0].text
+  assert.ok(text.length < 5_000, `expected clipped text, got ${text.length}`)
+  assert.ok(text.endsWith('（已截断）'))
+})
