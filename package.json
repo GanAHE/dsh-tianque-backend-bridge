@@ -6,11 +6,11 @@
   "author": "GanAHE",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GanAHE/TianqueDshBackendBridge.git"
+    "url": "git+https://github.com/GanAHE/dsh-tianque-backend-bridge.git"
   },
-  "homepage": "https://github.com/GanAHE/TianqueDshBackendBridge#readme",
+  "homepage": "https://github.com/GanAHE/dsh-tianque-backend-bridge#readme",
   "bugs": {
-    "url": "https://github.com/GanAHE/TianqueDshBackendBridge/issues"
+    "url": "https://github.com/GanAHE/dsh-tianque-backend-bridge/issues"
   },
   "keywords": [
     "dsh",

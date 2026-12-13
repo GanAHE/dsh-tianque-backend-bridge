@@ -21,7 +21,7 @@
 dsh plugin --profile <name> add dsh-tianque-backend-bridge
 
 # 本地 tgz
-dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.9.tgz
+dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.10.tgz
 ```
 
 要求 DSH `>= 0.2.2-rc.1`、Node `>= 22`。插件目录需位于 `~/.dsh/profiles/` 之下，才能解析宿主提供的 `@deepseek-ai/*` 包。
@@ -53,7 +53,7 @@ Version `0.0.9` beta. Verified with DSH `0.2.3-alpha.4`, OMP `19.4.0` and OpenCo
 dsh plugin --profile <name> add dsh-tianque-backend-bridge
 
 # local tarball
-dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.9.tgz
+dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.10.tgz
 ```
 
 Requires DSH `>= 0.2.2-rc.1` and Node `>= 22`. The plugin must live under `~/.dsh/profiles/` so it can resolve the host-provided `@deepseek-ai/*` packages.

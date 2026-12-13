@@ -30,12 +30,11 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 
 ## 安装
 
-打包产物在 `dist-package/`：
+```bash
+dsh plugin --profile <name> add dsh-tianque-backend-bridge
+```
 
-| 文件 | 大小 | 用途 |
-|---|---|---|
-| `dsh-tianque-backend-bridge-0.0.9.tgz` | ~0.9 MB | 标准 npm 包，**推荐**（依赖由 pnpm 解析） |
-| `dsh-tianque-backend-bridge-0.0.9-portable.zip` | ~6 MB | 自包含运行时依赖，用于离线/无网络环境 |
+`pnpm` 会把 `@agentclientprotocol/sdk`、`yaml` 等运行时依赖装进插件自身的 `node_modules`，宿主提供的 `@deepseek-ai/*` 包则从 `~/.dsh/profiles/node_modules` 解析。
 
 ### 环境要求
 
@@ -43,19 +42,12 @@ Windows 上插件会解析 npm/bun 生成的 `.cmd` shim（含 `%dp0%`、`%USERP
 - 不要把 `dsh` 全局 CLI 的旧版本（如 `0.1.5-rc.1`）当作验证环境：核心 API 差异会导致插件无法正常工作。
 - 运行时需要宿主提供的 `@deepseek-ai/schemastery` 与 `@deepseek-ai/dsh-llm`；DSH 通过 `~/.dsh/profiles/node_modules` 共享这些包，所以**插件目录必须位于 `~/.dsh/profiles/` 之下**才能解析到。
 
-### 方式一：tgz（推荐，已验证）
+### 本地安装（开发 / 离线）
 
 ```bash
-dsh plugin --profile <name> add <path-to>/dsh-tianque-backend-bridge-0.0.9.tgz
+npm pack                                                    # 生成 dsh-tianque-backend-bridge-0.0.10.tgz
+dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.10.tgz
 ```
-
-`pnpm` 会把 `@agentclientprotocol/sdk`、`yaml` 等运行时依赖装进插件自身的 `node_modules`，宿主包则从 `~/.dsh/profiles/node_modules` 解析。
-
-### 方式二：便携目录（离线）
-
-解压 `-portable.zip` 到 `~/.dsh/profiles/` 之下（例如 `~/.dsh/profiles/desktop/plugins/dsh-tianque-backend-bridge`），再在 DSH Desktop 的“插件 → 添加插件 → 本地目录”选择该目录。
-
-目录内已带生产依赖，无需再 `npm install`；注意不要解压到 `%TEMP%` 等 `~/.dsh` 之外的路径，否则宿主包解析不到。
 
 > 注意：`file:` 方式安装的包可能被 DSH 启动自愈当作 orphan 卸载（表现为“装了、重启就没了”）。
 
