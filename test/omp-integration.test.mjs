@@ -11,8 +11,10 @@ import { OmpBackendProvider } from '../lib/types/host/backends/omp-provider.js'
 function createStubOmp ({
   models = [{ provider: 'laptop', id: 'qwen', name: 'qwen', contextWindow: 200000, reasoning: true, thinking: { efforts: ['low', 'high'] } }],
   promptDelayMs = 0,
+  /** 后端会话的初始模型；与 DSH 请求的模型不同，用来验证模型真的下发。 */
+  initialModel,
 } = {}) {
-  const state = { model: `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0 }
+  const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0 }
 
   const send = write => message => write(`${JSON.stringify(message)}\n`)
 
@@ -26,14 +28,23 @@ function createStubOmp ({
       case 'get_available_models':
         return respond({ models })
       case 'set_model':
+        state.setModelCalls += 1
         state.model = `${frame.provider}/${frame.modelId}`
         return respond({})
       case 'set_thinking_level':
         if (!models[0].thinking.efforts.includes(frame.level)) return fail(`thinking level not supported: ${frame.level}`)
         state.thinking = frame.level
         return respond({})
-      case 'get_state':
-        return respond({ sessionId: state.sessionId, sessionFile: `/tmp/${state.sessionId}.json`, model: { provider: 'laptop', id: 'qwen' }, thinkingLevel: state.thinking })
+      case 'get_state': {
+        // 与真实 omp 一致：回报会话当前真实的模型；未设置时不回报 model 字段。
+        const slash = state.model.indexOf('/')
+        return respond({
+          sessionId: state.sessionId,
+          sessionFile: `/tmp/${state.sessionId}.json`,
+          ...(slash > 0 ? { model: { provider: state.model.slice(0, slash), id: state.model.slice(slash + 1) } } : {}),
+          thinkingLevel: state.thinking,
+        })
+      }
       case 'prompt': {
         state.prompts += 1
         send(write)({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'hi' } })
@@ -99,6 +110,37 @@ test('a thinking level the backend refuses keeps the backend level instead of fa
   const session = await omp.createSession({ cwd: process.cwd(), model: 'laptop/qwen', thinking: 'max' })
   assert.equal(agent.state.thinking, 'low')
   assert.equal(session.thinking, 'low')
+  await omp.dispose()
+})
+
+test('createSession delivers the requested model when the backend starts on another model', async () => {
+  // 回归：session.model 预置成 options.model 会让 setModel 相等短路，
+  // set_model 一次都不下发，后端继续跑自己的默认模型，界面却显示所选模型。
+  const agent = createStubOmp({ initialModel: 'laptop/qwen' })
+  const omp = provider(agent)
+  const session = await omp.createSession({ cwd: process.cwd(), model: 'desktop/sonnet-x' })
+  assert.equal(agent.state.setModelCalls, 1)
+  assert.equal(agent.state.model, 'desktop/sonnet-x')
+  assert.equal(session.model, 'desktop/sonnet-x')
+  await omp.dispose()
+})
+
+test('createSession skips set_model when the backend is already on the requested model', async () => {
+  const agent = createStubOmp({ initialModel: 'laptop/qwen' })
+  const omp = provider(agent)
+  const session = await omp.createSession({ cwd: process.cwd(), model: 'laptop/qwen' })
+  assert.equal(agent.state.setModelCalls, 0)
+  assert.equal(session.model, 'laptop/qwen')
+  await omp.dispose()
+})
+
+test('resumeSession delivers the requested model onto the resumed backend session', async () => {
+  const agent = createStubOmp({ initialModel: 'laptop/qwen' })
+  const omp = provider(agent)
+  const session = await omp.resumeSession({ cwd: process.cwd(), backendSessionId: 'omp_stub', model: 'desktop/sonnet-x' })
+  assert.equal(agent.state.setModelCalls, 1)
+  assert.equal(agent.state.model, 'desktop/sonnet-x')
+  assert.equal(session.model, 'desktop/sonnet-x')
   await omp.dispose()
 })
 

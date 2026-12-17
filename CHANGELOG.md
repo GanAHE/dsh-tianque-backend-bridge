@@ -2,6 +2,27 @@
 
 本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
 
+## 0.0.11 — 2026-12-17
+
+### 修复：OMP 后端会话模型未下发
+
+- 现象：模型选择器显示所选模型（如 `chcnav/deepseek-v4.1-flash-1214`），OMP 会话却
+  一直跑自己的默认模型（`modelRoles.default`）；会话 jsonl 里的 `model` 与界面不符，
+  换后端注册表、omp 侧 `models.yml` 都正常，问题只在插件。
+- 根因：0.0.8 把 create/resume 里的 `client.setModel(...)` 直发改成走 provider 的
+  `setModel`（为档位容错），但 `session.model` 仍预置成 `options.model`，新 setter 的
+  相等短路使 `set_model` 一次都不下发；adapter 每轮的 `setModel` 同样被预置短路，
+  永远不纠正。0.0.8 给档位改了「以 get_state 真实值为准」，模型却漏改了。
+- 修复：`createSession` / `resumeSession` 的 `model` 预置改为 `get_state` 的真实值
+  （与档位同一原则；get_state 未回报时为空串，确保 `setModel` 必下发）。后端已处于
+  所选模型时仍走相等短路，不多发 RPC；`set_model` 被后端拒绝时整轮显式失败，
+  不再静默跑错模型。
+- ACP provider（claude/codex/opencode 等）不受影响：其 create/resume 的 `model` 预置
+  本就取自后端 `configOptions` 的真实值，相等短路是真实的「已在该模型」判定。
+- `test/omp-integration.test.mjs`：桩改为按 `get_state` 回报会话真实模型并计数
+  `set_model`；新增 3 条用例——后端初始模型与请求不同必须下发、相同则跳过、
+  resume 同样下发。
+
 ## 0.0.10 — 2026-12-13
 
 ### 后端工具调用在界面上可见

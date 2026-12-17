@@ -141,7 +141,9 @@ export class OmpBackendProvider implements BackendProvider {
     const session: BackendSession = {
       id: String(state.sessionId ?? `omp-${Date.now()}`),
       backend: 'omp',
-      model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
+      // 模型与档位同理：以 get_state 的真实值为准。预置成 options.model 会让下面的 setModel
+      // 相等短路，set_model 一次都不下发，后端继续跑自己的默认模型，界面却显示所选模型。
+      model: state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : '',
       // 档位可能被后端拒绝（该模型不支持），以 get_state 的真实值为准。
       thinking: state.thinkingLevel ?? options.thinking,
       planMode: options.planMode ?? false,
@@ -169,7 +171,8 @@ export class OmpBackendProvider implements BackendProvider {
     const session: BackendSession = {
       id: String(state.sessionId ?? options.backendSessionId),
       backend: 'omp',
-      model: options.model ?? (state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : ''),
+      // 同 createSession：以 get_state 的真实值为准，避免 setModel 相等短路吞掉 set_model。
+      model: state.model?.provider !== undefined && state.model?.id !== undefined ? `${state.model.provider}/${state.model.id}` : '',
       // 档位可能被后端拒绝（该模型不支持），以 get_state 的真实值为准。
       thinking: state.thinkingLevel ?? options.thinking,
       planMode: options.planMode ?? false,
