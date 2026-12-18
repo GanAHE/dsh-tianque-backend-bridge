@@ -1,0 +1,14 @@
+{
+  "name": "dsh-tianque-backend-bridge",
+  "screenshots": [
+    {
+      "url": "dsh-market/screenshots/settings-omp.jpg",
+      "caption": "插件设置 · OMP 后端：可执行文件、工作目录、版本与更新、后端会话导入"
+    },
+
+    {
+      "url": "dsh-market/screenshots/sessions.jpg",
+      "caption": "后端会话 · OpenCode 配置与按项目分组的会话表格、分组折叠与打开删除"
+    }
+  ]
+}

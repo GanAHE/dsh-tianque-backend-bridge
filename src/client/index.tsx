@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
@@ -83,6 +83,41 @@ interface SessionsService {
 interface UiWorkspaceLike {
   openSession(target: string): void
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
+  /** 可选（新版宿主）：在指定 Workspace 内创建/复用会话并返回 SessionId；用于把导入落进对应侧边栏分组。 */
+  connectWorkspace?(workspaceId: string, options?: Record<string, unknown>): Promise<string>
+}
+
+/** 宿主 Workspace 行（dsh-api-workspace-controller WorkspaceView 的宽松投影）。 */
+interface WorkspaceViewLike {
+  workspaceId?: string
+  path?: string
+  title?: string
+}
+
+/** 客户端 workspaces 服务（IWorkspaces 的宽松投影）；旧版宿主可能缺失。 */
+interface WorkspacesLike {
+  list: {
+    getSnapshot(): { items?: readonly WorkspaceViewLike[] } | readonly WorkspaceViewLike[] | undefined
+  }
+}
+
+/** Windows 路径大小写不敏感；客户端环境未必有 process，做存在性守卫。 */
+const IS_WIN32 = typeof process !== 'undefined' && process.platform === 'win32'
+
+/** 路径归一化：去首尾空白与尾部分隔符；Windows 下转小写。用于 Workspace 目录匹配。 */
+function normalizePath(value: string): string {
+  const trimmed = value.trim().replace(/[\\/]+$/, '')
+  return IS_WIN32 ? trimmed.toLowerCase() : trimmed
+}
+
+/** 从宽松快照（数组或 { items }）读取 Workspace 列表。 */
+function workspaceItems(snapshot: { items?: readonly WorkspaceViewLike[] } | readonly WorkspaceViewLike[] | undefined): readonly WorkspaceViewLike[] {
+  if (Array.isArray(snapshot)) return snapshot as readonly WorkspaceViewLike[]
+  if (snapshot !== undefined) {
+    const items = (snapshot as { items?: readonly WorkspaceViewLike[] }).items
+    return items ?? []
+  }
+  return []
 }
 
 interface ModelGroup {
@@ -126,6 +161,7 @@ interface BridgeClientContext {
   inject(deps: string[], callback: (child: BridgeClientContext & {
     sidebarRightTabs?: SidebarTabRegistry
     uiWorkspace?: UiWorkspaceLike
+    workspaces?: WorkspacesLike
   }) => void): void
 }
 
@@ -475,16 +511,8 @@ const inputStyle: CSSProperties = {
 const labelStyle: CSSProperties = {
   display: 'grid',
   gap: 6,
-  marginBottom: 14,
   color: 'var(--dsw-alias-label-secondary, inherit)',
   fontSize: 12,
-}
-
-const sectionStyle: CSSProperties = {
-  display: 'grid',
-  gap: 4,
-  padding: '16px 0',
-  borderBottom: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.35))',
 }
 
 /** 保存操作条：贴在表单末尾，上方留一条分隔线，避免和下面的致谢混在一起。 */
@@ -518,6 +546,194 @@ const dangerButtonStyle: CSSProperties = {
   ...buttonStyle,
   border: '1px solid color-mix(in srgb, #e5484d 55%, transparent)',
   color: '#e5484d',
+}
+
+/** 卡片容器：取代纯分隔线的扁平布局——圆角、细边框、淡底，形成分组感。 */
+const cardStyle: CSSProperties = {
+  display: 'grid',
+  gap: 14,
+  padding: '16px 18px',
+  borderRadius: 12,
+  border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.28))',
+  background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 4%, transparent)',
+}
+
+const cardHeadStyle: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+}
+
+const accentBarStyle = (color: string): CSSProperties => ({
+  width: 3,
+  height: 14,
+  borderRadius: 2,
+  background: color,
+  flex: 'none',
+})
+
+const cardTitleStyle: CSSProperties = {
+  margin: 0,
+  fontSize: 13,
+  fontWeight: 600,
+  color: 'var(--dsw-alias-label-primary, #222)',
+}
+
+const cardHintStyle: CSSProperties = {
+  margin: 0,
+  fontSize: 11,
+  lineHeight: '17px',
+  color: 'var(--dsw-alias-label-tertiary, #777)',
+}
+
+/** 主操作按钮：实色填充，与幽灵按钮形成视觉层级。 */
+const primaryButtonStyle = (accent = '#4D6BFE'): CSSProperties => ({
+  padding: '8px 16px',
+  border: 'none',
+  borderRadius: 'var(--dsw-radius-sm, 6px)',
+  background: accent,
+  color: '#fff',
+  fontWeight: 500,
+  cursor: 'pointer',
+})
+
+/** 概览统计前的语义色圆点：单卡内区分三块数据，不做整块渐变填充。 */
+const statDotStyle = (color: string): CSSProperties => ({
+  display: 'inline-block',
+  width: 7,
+  height: 7,
+  borderRadius: 999,
+  marginRight: 8,
+  verticalAlign: 'middle',
+  background: color,
+})
+
+/** 概览卡内统计列之间的细分隔线。 */
+const statDividerStyle: CSSProperties = {
+  borderRight: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.18))',
+}
+
+const statNumberStyle: CSSProperties = {
+  fontSize: 21,
+  lineHeight: '25px',
+  fontWeight: 700,
+  fontVariantNumeric: 'tabular-nums',
+  color: 'var(--dsw-alias-label-primary, #222)',
+}
+
+const statLabelStyle: CSSProperties = {
+  fontSize: 11,
+  letterSpacing: '.02em',
+  color: 'var(--dsw-alias-label-tertiary, #777)',
+}
+
+/** 悬停/反馈样式走注入样式表：内联 style 写不了伪类。 */
+const UI_CSS = `
+.tq-row{transition:background .12s ease}
+.tq-row:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 5%, transparent)}
+.tq-group{transition:background .12s ease}
+.tq-group:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 10%, transparent)}
+.tq-act{background:none;border:none;padding:2px 6px;border-radius:6px;font-size:11.5px;color:#7C9AFF;cursor:pointer}
+.tq-act:hover{background:color-mix(in srgb, #4D6BFE 12%, transparent)}
+.tq-act-del{color:#e57373}
+.tq-act-del:hover{background:color-mix(in srgb, #e5484d 12%, transparent)}
+`
+
+/** 会话表格：表头/单元格/分组行的统一样式。 */
+const thStyle: CSSProperties = {
+  textAlign: 'left',
+  fontSize: 10.5,
+  letterSpacing: '.06em',
+  color: 'var(--dsw-alias-label-tertiary, #777)',
+  padding: '8px 10px',
+  fontWeight: 600,
+  background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 6%, transparent)',
+  borderBottom: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.28))',
+}
+
+const tdStyle: CSSProperties = {
+  padding: '10px 10px',
+  borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.10))',
+  verticalAlign: 'middle',
+}
+
+const groupRowStyle: CSSProperties = {
+  padding: '8px 10px',
+  cursor: 'pointer',
+  background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 8%, transparent)',
+  fontWeight: 600,
+  fontSize: 12,
+}
+
+const groupCountStyle: CSSProperties = {
+  marginLeft: 8,
+  padding: '0 7px',
+  borderRadius: 8,
+  background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 12%, transparent)',
+  fontSize: 10.5,
+  color: 'var(--dsw-alias-label-secondary, #999)',
+}
+
+const badgeStyle: CSSProperties = {
+  padding: '1px 7px',
+  borderRadius: 8,
+  background: 'color-mix(in srgb, #4D6BFE 14%, transparent)',
+  color: '#7C9AFF',
+  fontSize: 11,
+  whiteSpace: 'nowrap',
+}
+
+/** 开关控件：取代原生 checkbox；启用时轨道填后端色。 */
+function Switch({ checked, accent, label, onToggle }: { checked: boolean; accent: string; label: ReactNode; onToggle: (next: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onToggle(!checked)}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: 0,
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        fontSize: 13,
+        cursor: 'pointer',
+        textAlign: 'left',
+      }}
+    >
+      <span
+        aria-hidden="true"
+        style={{
+          position: 'relative',
+          width: 34,
+          height: 20,
+          borderRadius: 10,
+          flex: 'none',
+          background: checked ? accent : 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 16%, transparent)',
+          border: checked ? '1px solid transparent' : '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.4))',
+          transition: 'background 0.15s ease',
+        }}
+      >
+        <span
+          style={{
+            position: 'absolute',
+            top: 2,
+            left: checked ? 18 : 2,
+            width: 14,
+            height: 14,
+            borderRadius: '50%',
+            background: '#fff',
+            boxShadow: '0 1px 3px rgba(0, 0, 0, 0.35)',
+            transition: 'left 0.15s ease',
+          }}
+        />
+      </span>
+      <span>{label}</span>
+    </button>
+  )
 }
 
 /** host 控制端点端口缓存：命中后复用，连接失败时重新扫描。 */
@@ -653,7 +869,7 @@ function ConfirmDialog({ state, busy, onBusy, onClose }: { state: ConfirmState; 
   )
 }
 
-function UpdateCard({ backend, control }: { backend: 'omp' | 'opencode'; control: ControlPanel }) {
+function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencode'; control: ControlPanel; onVersion?: (version: string | undefined) => void }) {
   const [info, setInfo] = useState<ControlStatus['backends'][string]>()
   const [loading, setLoading] = useState(false)
   const [output, setOutput] = useState('')
@@ -673,6 +889,7 @@ function UpdateCard({ backend, control }: { backend: 'omp' | 'opencode'; control
   }, [backend, control])
 
   useEffect(() => { void check() }, [check])
+  useEffect(() => { onVersion?.(info?.version) }, [info, onVersion])
 
   const update = useCallback(async () => {
     setLoading(true)
@@ -690,52 +907,46 @@ function UpdateCard({ backend, control }: { backend: 'omp' | 'opencode'; control
   }, [backend, control, check])
 
   return (
-    <div style={{ display: 'grid', gap: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <strong style={{ fontSize: 13, color: 'var(--dsw-alias-label-primary, #222)' }}>版本与更新</strong>
-        <button type="button" style={buttonStyle} disabled={loading} onClick={() => void check()}>
-          {loading ? '检查中…' : '检查更新'}
-        </button>
-      </div>
-      <div style={{ display: 'grid', gap: 4, fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span>当前版本</span>
-          <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.version ?? '—'}</span>
-        </div>
-        {info?.packageCurrent === undefined ? null : (
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-            <span>已安装版本</span>
-            <span style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info.packageCurrent}</span>
-          </div>
-        )}
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span>最新版本</span>
-          <span style={{ color: 'var(--dsw-alias-label-primary, #222)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            {info?.latest ?? '—'}
-            {info?.updateAvailable === true ? (
-              <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
-            ) : null}
-          </span>
-        </div>
-        {info?.error === undefined ? null : (
-          <div style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, overflowWrap: 'anywhere' }}>{info.error}</div>
-        )}
-      </div>
-      {info?.packageName === undefined ? null : (
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" style={buttonStyle} disabled={loading} onClick={() => void update()}>
-            {loading ? '更新中…' : '执行更新'}
+    <section style={cardStyle}>
+      <div style={cardHeadStyle}>
+        <span style={accentBarStyle('#4D6BFE')} />
+        <h3 style={cardTitleStyle}>版本与更新</h3>
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flex: 'none' }}>
+          <button type="button" style={buttonStyle} disabled={loading} onClick={() => void check()}>
+            {loading ? '检查中…' : '检查更新'}
           </button>
-          <span style={{ alignSelf: 'center', fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+          {info?.packageName === undefined ? null : (
+            <button type="button" style={primaryButtonStyle()} disabled={loading} onClick={() => void update()}>
+              {loading ? '更新中…' : '执行更新'}
+            </button>
+          )}
+        </span>
+      </div>
+      <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
+        <span>当前版本 <b style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.version ?? '—'}</b></span>
+        {info?.packageCurrent === undefined ? null : (
+          <span>已安装 <b style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info.packageCurrent}</b></span>
+        )}
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          最新版本 <b style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.latest ?? '—'}</b>
+          {info?.updateAvailable === true ? (
+            <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
+          ) : null}
+        </span>
+        {info?.packageName === undefined ? null : (
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', fontFamily: 'var(--dsw-font-mono, monospace)' }}>
             {info.manager ?? 'npm'} update -g {info.packageName}
           </span>
-        </div>
+        )}
+      </div>
+      {info?.error === undefined ? null : (
+        <div style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, overflowWrap: 'anywhere' }}>{info.error}</div>
       )}
       {output === '' ? null : (
         <pre style={{ margin: 0, padding: 10, maxHeight: 220, overflow: 'auto', borderRadius: 6, background: 'var(--dsw-alias-button-ghost-active-fill, transparent)', color: 'var(--dsw-alias-label-primary, inherit)', fontSize: 11, lineHeight: '16px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{output}</pre>
       )}
       {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
-    </div>
+    </section>
   )
 }
 
@@ -784,13 +995,15 @@ function groupByProject(entries: ControlSessionEntry[]): Array<{ cwd: string; en
   return groups
 }
 
-function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectories, onConfirm }: {
+function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onStats }: {
   backend: 'omp' | 'opencode'
   control: ControlPanel
   uiWorkspace?: UiWorkspaceLike
+  workspaces?: WorkspacesLike
   sessions?: SessionsService
   modelDirectories?: ModelDirectoryResolver
   onConfirm: (state: ConfirmState) => void
+  onStats?: (count: number, groups: number) => void
 }) {
   const [open, setOpen] = useState(false)
   const [list, setList] = useState<ControlSessionList>()
@@ -803,6 +1016,9 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
   // 分组折叠状态：key 为 cwd，默认展开。
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const groups = useMemo(() => groupByProject(list?.sessions ?? []), [list])
+  useEffect(() => {
+    if (list !== undefined) onStats?.(list.sessions.length, groups.length)
+  }, [list, groups, onStats])
 
   // 懒加载：展开时才发起查询。
   const load = useCallback(async () => {
@@ -845,14 +1061,43 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
         throw new Error('当前环境不支持该操作')
       }
       console.debug(`[tianque-backend-bridge] openEntry: creating session for ${entry.backendSessionId}`)
+      // 优先落进与后端目录匹配的 Workspace：侧边栏按 Workspace 成员关系分组，
+      // 命中即把导入的会话直接放进对应分组；找不到或失败时沿用原创建路径。
+      const connect = uiWorkspace.connectWorkspace
+      let workspaceId: string | undefined
+      if (entry.cwd !== undefined && workspaces !== undefined && connect !== undefined) {
+        try {
+          const target = normalizePath(entry.cwd)
+          workspaceId = workspaceItems(workspaces.list.getSnapshot())
+            .find(item => typeof item.path === 'string' && normalizePath(item.path) === target)?.workspaceId
+        } catch {
+          workspaceId = undefined
+        }
+      }
+      const createWithCwdFallback = async (): Promise<string> => {
+        try {
+          return await createSession(entry.cwd)
+        } catch (reason) {
+          // 后端记录的目录可能已被删除/不可写：退回宿主默认目录再建一次，不再让「打开」直接失败。
+          if (entry.cwd === undefined) throw reason
+          console.debug(`[tianque-backend-bridge] openEntry: create with cwd failed, retrying: ${reason instanceof Error ? reason.message : String(reason)}`)
+          return await createSession()
+        }
+      }
       let dshSessionId: string
-      try {
-        dshSessionId = await createSession(entry.cwd)
-      } catch (reason) {
-        // 后端记录的目录可能已被删除/不可写：退回宿主默认目录再建一次，不再让「打开」直接失败。
-        if (entry.cwd === undefined) throw reason
-        console.debug(`[tianque-backend-bridge] openEntry: create with cwd failed, retrying: ${reason instanceof Error ? reason.message : String(reason)}`)
-        dshSessionId = await createSession()
+      if (workspaceId !== undefined && connect !== undefined) {
+        try {
+          dshSessionId = await Promise.race([
+            connect(workspaceId),
+            wait(15_000).then(() => { throw new Error('创建会话超时，请重试') }),
+          ])
+          console.debug(`[tianque-backend-bridge] openEntry: connected ${dshSessionId} in workspace ${workspaceId}`)
+        } catch (reason) {
+          console.debug(`[tianque-backend-bridge] openEntry: connectWorkspace failed: ${reason instanceof Error ? reason.message : String(reason)}`)
+          dshSessionId = await createWithCwdFallback()
+        }
+      } else {
+        dshSessionId = await createWithCwdFallback()
       }
       console.debug(`[tianque-backend-bridge] openEntry: created ${dshSessionId}`)
       console.debug('[tianque-backend-bridge] openEntry: prebinding')
@@ -928,7 +1173,7 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
       opening.current = false
       setOpeningId(undefined)
     }
-  }, [backend, control, modelDirectories, sessions, uiWorkspace])
+  }, [backend, control, modelDirectories, sessions, uiWorkspace, workspaces])
 
   const deleteEntry = useCallback((entry: ControlSessionEntry) => {
     onConfirm({
@@ -968,10 +1213,14 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
   }, [backend, control, load, onConfirm, uiWorkspace])
 
   return (
-    <div style={{ display: 'grid', gap: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <strong style={{ fontSize: 13, color: 'var(--dsw-alias-label-primary, #222)' }}>后端会话</strong>
-        <div style={{ display: 'flex', gap: 8 }}>
+    <section style={cardStyle}>
+      <div style={cardHeadStyle}>
+        <span style={accentBarStyle(BACKEND_STYLES[backend].accent)} />
+        <h3 style={cardTitleStyle}>后端会话</h3>
+        <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+          {list === undefined ? '按项目分组 · 打开导入历史' : `共 ${list.sessions.length} 个会话 · ${groups.length} 个项目`}
+        </span>
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flex: 'none' }}>
           {list === undefined ? null : (
             <button type="button" style={buttonStyle} disabled={loading} onClick={() => void load()}>
               {loading ? '刷新中…' : '刷新'}
@@ -989,7 +1238,7 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
           >
             {open ? '收起' : '展开查询'}
           </button>
-        </div>
+        </span>
       </div>
       {open ? (
         <div style={{ display: 'grid', gap: 8 }}>
@@ -1003,181 +1252,181 @@ function SessionPanel({ backend, control, uiWorkspace, sessions, modelDirectorie
           )}
           {loading && list === undefined ? <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>查询中…</div> : null}
           {list === undefined ? null : list.sessions.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>没有会话。</div>
+            <div style={{ padding: '20px 14px', borderRadius: 10, border: '1px dashed var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.35))', textAlign: 'center', fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+              还没有后端会话。先在后端创建一个，再回来导入。
+            </div>
           ) : (
-            <>
-              <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
-                共 {list.sessions.length} 个会话 · {groups.length} 个项目
-              </div>
-              {groups.map(group => {
-                const isCollapsed = collapsed[group.cwd] === true
-                return (
-                  <div key={group.cwd === '' ? '\u0000empty' : group.cwd} style={{ display: 'grid', gap: 4 }}>
-                    <button
-                      type="button"
-                      title={group.cwd === '' ? '未指定目录' : group.cwd}
-                      onClick={() => setCollapsed(prev => ({ ...prev, [group.cwd]: !isCollapsed }))}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        width: '100%',
-                        padding: '6px 8px',
-                        border: 'none',
-                        borderRadius: 6,
-                        background: 'transparent',
-                        color: 'var(--dsw-alias-label-secondary, inherit)',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                      }}
-                    >
-                      <span style={{ flex: 'none', width: 10, fontSize: 10, opacity: 0.75 }}>{isCollapsed ? '▸' : '▾'}</span>
-                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {projectName(group.cwd)}
-                      </span>
-                      <span style={{ flex: 'none', padding: '0 6px', borderRadius: 8, background: 'var(--dsw-alias-button-ghost-active-fill, rgba(128,128,128,0.16))', fontSize: 10.5 }}>
-                        {group.entries.length}
-                      </span>
-                      <span style={{ flex: 1, minWidth: 0, fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary, #777)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>
-                        {group.cwd === '' ? '' : group.cwd}
-                      </span>
-                    </button>
-                    {isCollapsed ? null : group.entries.map(entry => (
-                      <div
-                        key={entry.backendSessionId}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '8px 10px 8px 18px',
-                          border: '1px solid var(--dsw-alias-border-l4, var(--dsw-alias-button-ghost-active-border, currentColor))',
-                          borderRadius: 7,
-                          background: 'var(--dsw-alias-button-ghost-active-fill, transparent)',
-                        }}
-                      >
-                        <div style={{ flex: 1, minWidth: 0, display: 'grid', gap: 3 }}>
-                          <span
-                            title={entry.title === '' ? '未命名会话' : entry.title}
-                            style={{ fontSize: 12.5, fontWeight: entry.title === '' ? 400 : 500, color: entry.title === '' ? 'var(--dsw-alias-label-tertiary, #777)' : 'var(--dsw-alias-label-primary, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            <div style={{ borderRadius: 10, border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.22))', overflow: 'hidden', background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 2%, transparent)' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                <thead>
+                  <tr>
+                    <th style={thStyle}>会话</th>
+                    <th style={thStyle}>模型</th>
+                    <th style={thStyle}>更新</th>
+                    <th style={thStyle}>状态</th>
+                    <th style={{ ...thStyle, whiteSpace: 'nowrap' }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {groups.map(group => {
+                    const isCollapsed = collapsed[group.cwd] === true
+                    return (
+                      <Fragment key={group.cwd === '' ? '\u0000empty' : group.cwd}>
+                        <tr>
+                          <td
+                            colSpan={5}
+                            className="tq-group"
+                            onClick={() => setCollapsed(prev => ({ ...prev, [group.cwd]: !isCollapsed }))}
+                            title={group.cwd === '' ? '未指定目录' : group.cwd}
+                            style={groupRowStyle}
                           >
-                            {entry.title === '' ? '未命名会话' : entry.title}
-                          </span>
-                          <span style={{ display: 'flex', gap: 6, fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', overflow: 'hidden', whiteSpace: 'nowrap' }}>
-                            <span style={{ flex: 'none' }}>{formatRelative(entry.updatedAt)}</span>
-                            {entry.model === undefined ? null : (
-                              <>
-                                <span style={{ flex: 'none', opacity: 0.5 }}>·</span>
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.model}</span>
-                              </>
-                            )}
-                            <span style={{ flex: 'none', opacity: 0.5 }}>·</span>
-                            <span style={{ flex: 'none', fontFamily: 'var(--dsw-font-mono, monospace)' }}>{entry.backendSessionId.slice(0, 8)}</span>
-                          </span>
-                        </div>
-                        {entry.dshSessionId === undefined ? null : (
-                          <span
-                            title={`已绑定 DSH 会话 ${entry.dshSessionId}`}
-                            style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 12%, transparent)', color: '#4D6BFE', fontSize: 11, whiteSpace: 'nowrap', flex: 'none' }}
-                          >
-                            已绑定
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          style={{ ...buttonStyle, padding: '5px 12px', fontSize: 12, flex: 'none' }}
-                          disabled={openingId !== undefined}
-                          onClick={() => void openEntry(entry)}
-                        >
-                          {openingId === entry.backendSessionId
-                            ? '打开中…'
-                            : entry.dshSessionId !== undefined && sessions?.list.getSnapshot().byId[entry.dshSessionId] !== undefined ? '跳转' : '打开'}
-                        </button>
-                        <button
-                          type="button"
-                          style={{ ...dangerButtonStyle, padding: '5px 12px', fontSize: 12, flex: 'none' }}
-                          disabled={openingId !== undefined}
-                          onClick={() => deleteEntry(entry)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )
-              })}
-            </>
+                            <span style={{ marginRight: 6, fontSize: 10, opacity: 0.75 }}>{isCollapsed ? '▸' : '▾'}</span>
+                            <b>{projectName(group.cwd)}</b>
+                            <span style={groupCountStyle}>{group.entries.length}</span>
+                            <span style={{ marginLeft: 10, fontWeight: 400, fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                              {group.cwd === '' ? '' : group.cwd}
+                            </span>
+                          </td>
+                        </tr>
+                        {isCollapsed ? null : group.entries.map(entry => (
+                          <tr key={entry.backendSessionId} className="tq-row">
+                            <td style={tdStyle}>
+                              <span style={{ display: 'inline-flex', verticalAlign: '-2px', marginRight: 8 }}>
+                                <BackendMark backend={backend} size={14} />
+                              </span>
+                              <span
+                                title={entry.title === '' ? '未命名会话' : entry.title}
+                                style={{ fontWeight: entry.title === '' ? 400 : 600, color: entry.title === '' ? 'var(--dsw-alias-label-tertiary, #777)' : 'var(--dsw-alias-label-primary, inherit)' }}
+                              >
+                                {entry.title === '' ? '未命名会话' : entry.title}
+                              </span>
+                              <span style={{ marginLeft: 8, fontSize: 10.5, fontFamily: 'var(--dsw-font-mono, monospace)', color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                                {entry.backendSessionId.slice(0, 8)}
+                              </span>
+                            </td>
+                            <td style={{ ...tdStyle, maxWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-secondary, #999)' }}>
+                              {entry.model ?? '—'}
+                            </td>
+                            <td style={{ ...tdStyle, whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                              {formatRelative(entry.updatedAt)}
+                            </td>
+                            <td style={tdStyle}>
+                              {entry.dshSessionId === undefined ? null : (
+                                <span title={`已绑定 DSH 会话 ${entry.dshSessionId}`} style={badgeStyle}>已绑定</span>
+                              )}
+                            </td>
+                            <td style={{ ...tdStyle, whiteSpace: 'nowrap' }}>
+                              <button
+                                type="button"
+                                className="tq-act"
+                                disabled={openingId !== undefined}
+                                onClick={() => void openEntry(entry)}
+                              >
+                                {openingId === entry.backendSessionId
+                                  ? '打开中…'
+                                  : entry.dshSessionId !== undefined && sessions?.list.getSnapshot().byId[entry.dshSessionId] !== undefined ? '跳转' : '打开'}
+                              </button>
+                              <button
+                                type="button"
+                                className="tq-act tq-act-del"
+                                disabled={openingId !== undefined}
+                                onClick={() => deleteEntry(entry)}
+                              >
+                                删除
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </Fragment>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       ) : null}
-    </div>
+    </section>
   )
 }
 
-function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, sessions, modelDirectories, onConfirm }: {
+function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onVersion, onStats }: {
   backend: 'omp' | 'opencode'
   panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
   control: ControlPanel
   settings: BridgeSettings
   onPatch: (patch: Partial<BackendSettings>) => void
   uiWorkspace?: UiWorkspaceLike
+  workspaces?: WorkspacesLike
   sessions?: SessionsService
   modelDirectories?: ModelDirectoryResolver
   onConfirm: (state: ConfirmState) => void
+  onVersion?: (version: string | undefined) => void
+  onStats?: (count: number, groups: number) => void
 }) {
   const isOmp = backend === 'omp'
   const entry = settings[backend]
+  const backendStyles = BACKEND_STYLES[backend]
   return (
     <>
-      <section style={sectionStyle}>
-        <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>{BACKEND_LABELS[backend]}</h3>
-        <label style={labelStyle}>
-          <span><input type="checkbox" checked={entry.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => onPatch({ enabled: event.target.checked })} /> 启用 {BACKEND_LABELS[backend]} 后端</span>
-        </label>
-        <label style={labelStyle}>可执行文件
-          <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
-        </label>
-        <label style={labelStyle}>默认工作目录
-          <input style={inputStyle} value={entry.cwd} onChange={event => onPatch({ cwd: event.target.value })} />
-        </label>
-        {isOmp ? (
-          <>
-            <label style={labelStyle}>Config overlay（可选）
-              <input style={inputStyle} value={entry.overlayPath ?? ''} onChange={event => onPatch({ overlayPath: event.target.value })} placeholder="留空使用 OMP 原生配置" />
-            </label>
-            <label style={labelStyle}>会话目录（可选）
-              <input style={inputStyle} value={entry.sessionsDir ?? ''} onChange={event => onPatch({ sessionsDir: event.target.value })} placeholder="留空使用默认 ~/.omp/agent/sessions" />
-            </label>
-          </>
-        ) : (
-          <label style={labelStyle}>数据目录（可选）
-            <input style={inputStyle} value={entry.dataDir ?? ''} onChange={event => onPatch({ dataDir: event.target.value })} placeholder="留空使用默认 ~/.local/share/opencode" />
+      <section style={cardStyle}>
+        <div style={cardHeadStyle}>
+          <span style={accentBarStyle(backendStyles.accent)} />
+          <h3 style={cardTitleStyle}>{BACKEND_LABELS[backend]} 配置</h3>
+          <span style={{ marginLeft: 'auto', flex: 'none' }}>
+            <Switch
+              checked={entry.enabled}
+              accent={backendStyles.accent}
+              label="启用后端"
+              onToggle={(next: boolean) => onPatch({ enabled: next })}
+            />
+          </span>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 16px' }}>
+          <label style={labelStyle}>可执行文件
+            <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
           </label>
-        )}
-        <label style={labelStyle}>更新包名（可选，配置后开放更新检查与执行）
-          <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : '例如 @opencode/cli'} />
-        </label>
-        <label style={labelStyle}>包管理器
-          <select style={inputStyle} value={entry.update.manager} onChange={event => onPatch({ update: { ...entry.update, manager: event.target.value } })}>
-            <option value="npm">npm</option>
-            <option value="bun">bun</option>
-          </select>
-        </label>
+          <label style={labelStyle}>默认工作目录
+            <input style={inputStyle} value={entry.cwd} onChange={event => onPatch({ cwd: event.target.value })} />
+          </label>
+          {isOmp ? (
+            <>
+              <label style={labelStyle}>Config overlay（可选）
+                <input style={inputStyle} value={entry.overlayPath ?? ''} onChange={event => onPatch({ overlayPath: event.target.value })} placeholder="留空使用 OMP 原生配置" />
+              </label>
+              <label style={labelStyle}>会话目录（可选）
+                <input style={inputStyle} value={entry.sessionsDir ?? ''} onChange={event => onPatch({ sessionsDir: event.target.value })} placeholder="留空使用默认 ~/.omp/agent/sessions" />
+              </label>
+            </>
+          ) : (
+            <label style={labelStyle}>数据目录（可选）
+              <input style={inputStyle} value={entry.dataDir ?? ''} onChange={event => onPatch({ dataDir: event.target.value })} placeholder="留空使用默认 ~/.local/share/opencode" />
+            </label>
+          )}
+          <label style={labelStyle}>更新包名（可选，配置后开放更新检查与执行）
+            <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : '例如 @opencode/cli'} />
+          </label>
+          <label style={labelStyle}>包管理器
+            <select style={inputStyle} value={entry.update.manager} onChange={event => onPatch({ update: { ...entry.update, manager: event.target.value } })}>
+              <option value="npm">npm</option>
+              <option value="bun">bun</option>
+            </select>
+          </label>
+        </div>
       </section>
 
-      <section style={sectionStyle}>
-        <UpdateCard backend={backend} control={control} />
-      </section>
+      <UpdateCard backend={backend} control={control} onVersion={onVersion} />
 
-      <section style={sectionStyle}>
-        <SessionPanel
-          backend={backend}
-          control={control}
-          uiWorkspace={uiWorkspace}
-          sessions={sessions}
-          modelDirectories={modelDirectories}
-          onConfirm={onConfirm}
-        />
-      </section>
+      <SessionPanel
+        backend={backend}
+        control={control}
+        uiWorkspace={uiWorkspace}
+        workspaces={workspaces}
+        sessions={sessions}
+        modelDirectories={modelDirectories}
+        onConfirm={onConfirm}
+        onStats={onStats}
+      />
     </>
   )
 }
@@ -1185,7 +1434,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, s
 export function ConfigSection({ panel, control, services }: {
   panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
   control: ControlPanel
-  services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike }
+  services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike; workspaces?: WorkspacesLike }
 }) {
   const [settings, setSettings] = useState<BridgeSettings>()
   const [savedSnapshot, setSavedSnapshot] = useState('')
@@ -1197,6 +1446,13 @@ export function ConfigSection({ panel, control, services }: {
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [conflicts, setConflicts] = useState<string[]>([])
   const [exporting, setExporting] = useState(false)
+  const [stats, setStats] = useState<{ sessions?: number; groups?: number; version?: string }>({})
+  const onStats = useCallback((count: number, groups: number) => {
+    setStats(previous => ({ ...previous, sessions: count, groups }))
+  }, [])
+  const onVersion = useCallback((version: string | undefined) => {
+    setStats(previous => ({ ...previous, version }))
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -1276,6 +1532,7 @@ export function ConfigSection({ panel, control, services }: {
   if (settings === undefined) return <p role="alert">{message || '配置不可用'}</p>
 
   const dirty = JSON.stringify(settings) !== savedSnapshot
+  const enabledBackends = (['omp', 'opencode'] as const).filter(key => settings[key].enabled)
 
   const tabs: Array<{ key: typeof tab; label: string }> = [
     { key: 'omp', label: 'OMP' },
@@ -1284,10 +1541,64 @@ export function ConfigSection({ panel, control, services }: {
   ]
 
   return (
-    <div style={{ display: 'grid', gap: 8, maxWidth: 760 }}>
-      <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 13 }}>
-        新建会话时选择后端，首次发送后固定；DSH 原生界面、权限与统计保持不变。
-      </p>
+    <div style={{ display: 'grid', gap: 14, maxWidth: 760 }}>
+      <style>{UI_CSS}</style>
+      <section style={cardStyle}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 14, color: 'var(--dsw-alias-label-primary, #222)' }}>天阙后端桥接</strong>
+          <span style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 14%, transparent)', color: '#7C9AFF', fontSize: 11, fontWeight: 600 }}>v{PLUGIN_VERSION}</span>
+          <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, flex: 'none' }}>
+            {(['omp', 'opencode'] as const).map(key => (
+              <span
+                key={key}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '4px 9px',
+                  borderRadius: 8,
+                  border: `1px solid ${BACKEND_STYLES[key].border}`,
+                  background: settings[key].enabled ? BACKEND_STYLES[key].tint : 'transparent',
+                  color: settings[key].enabled ? 'var(--dsw-alias-label-primary, inherit)' : 'var(--dsw-alias-label-tertiary, #888)',
+                  fontSize: 12,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <BackendMark backend={key} size={13} />
+                {settings[key].enabled ? BACKEND_LABELS[key] : `${BACKEND_LABELS[key]} · 未启用`}
+              </span>
+            ))}
+          </span>
+        </div>
+        <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 12, lineHeight: '18px' }}>
+          新建会话时选择后端，首次发送后固定；DSH 原生界面、权限与统计保持不变。
+        </p>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.18))', paddingTop: 12 }}>
+          <div style={{ display: 'grid', gap: 4, paddingRight: 18, ...statDividerStyle }}>
+            <b style={statNumberStyle}>
+              <span style={statDotStyle('#4D6BFE')} />
+              {enabledBackends.length} / 2
+            </b>
+            <span style={statLabelStyle}>
+              已启用后端{enabledBackends.length === 0 ? '' : `（${enabledBackends.map(key => BACKEND_LABELS[key]).join('、')}）`}
+            </span>
+          </div>
+          <div style={{ display: 'grid', gap: 4, padding: '0 18px', ...statDividerStyle }}>
+            <b style={statNumberStyle}>
+              <span style={statDotStyle('#8B5CF6')} />
+              {stats.sessions ?? '—'}
+            </b>
+            <span style={statLabelStyle}>后端会话{stats.groups === undefined ? '' : ` · ${stats.groups} 个项目`}</span>
+          </div>
+          <div style={{ display: 'grid', gap: 4, paddingLeft: 18 }}>
+            <b style={statNumberStyle}>
+              <span style={statDotStyle(BACKEND_STYLES[tab === 'opencode' ? 'opencode' : 'omp'].accent)} />
+              {stats.version ?? '—'}
+            </b>
+            <span style={statLabelStyle}>{BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本</span>
+          </div>
+        </div>
+      </section>
 
       {conflicts.length === 0 ? null : (
         <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
@@ -1308,7 +1619,7 @@ export function ConfigSection({ panel, control, services }: {
           setTab(next.key)
           requestAnimationFrame(() => document.getElementById(`tianque-backend-tab-${next.key}`)?.focus())
         }}
-        style={{ display: 'flex', gap: 4, borderBottom: '1px solid var(--dsw-alias-border-l4, #e5e5e5)' }}
+        style={{ display: 'flex', gap: 4, padding: 4, borderRadius: 10, border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.25))', background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 6%, transparent)', alignSelf: 'start' }}
       >
         {tabs.map(item => (
           <button
@@ -1321,16 +1632,21 @@ export function ConfigSection({ panel, control, services }: {
             tabIndex={tab === item.key ? 0 : -1}
             onClick={() => setTab(item.key)}
             style={{
-              padding: '8px 16px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 7,
+              padding: '7px 14px',
               border: 'none',
-              borderBottom: tab === item.key ? '2px solid #4D6BFE' : '2px solid transparent',
-              background: 'transparent',
+              borderRadius: 7,
+              background: tab === item.key ? 'var(--dsw-alias-button-elevated-fill, #fff)' : 'transparent',
               color: tab === item.key ? 'var(--dsw-alias-label-primary, #222)' : 'var(--dsw-alias-label-secondary, #666)',
               fontSize: 13,
               fontWeight: tab === item.key ? 600 : 400,
               cursor: 'pointer',
+              boxShadow: tab === item.key ? '0 1px 4px rgba(0, 0, 0, 0.15)' : 'none',
             }}
           >
+            <BackendMark backend={item.key === 'general' ? 'dsh' : item.key} size={14} />
             {item.label}
           </button>
         ))}
@@ -1350,9 +1666,12 @@ export function ConfigSection({ panel, control, services }: {
             settings={settings}
             onPatch={updateBackend('omp')}
             uiWorkspace={services.uiWorkspace}
+            workspaces={services.workspaces}
             sessions={services.sessions}
             modelDirectories={services.modelDirectories}
             onConfirm={setConfirm}
+            onVersion={onVersion}
+            onStats={onStats}
           />
         ) : null}
         {tab === 'opencode' ? (
@@ -1363,31 +1682,45 @@ export function ConfigSection({ panel, control, services }: {
             settings={settings}
             onPatch={updateBackend('opencode')}
             uiWorkspace={services.uiWorkspace}
+            workspaces={services.workspaces}
             sessions={services.sessions}
             modelDirectories={services.modelDirectories}
             onConfirm={setConfirm}
+            onVersion={onVersion}
+            onStats={onStats}
           />
         ) : null}
         {tab === 'general' ? (
           <>
-            <section style={sectionStyle}>
-              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>诊断</h3>
-              <p style={{ margin: '0 0 8px', color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+            <section style={cardStyle}>
+              <div style={cardHeadStyle}>
+                <span style={accentBarStyle('#4D6BFE')} />
+                <h3 style={cardTitleStyle}>诊断</h3>
+              </div>
+              <p style={cardHintStyle}>
                 遇到会话异常时导出诊断信息：版本、配置（敏感字段已隐藏）、模型档位与会话状态，便于快速定位问题。
               </p>
               <div>
-                <button type="button" style={buttonStyle} disabled={exporting} onClick={() => void exportDiagnostics()}>{exporting ? '导出中…' : '导出诊断日志'}</button>
+                <button type="button" style={primaryButtonStyle()} disabled={exporting} onClick={() => void exportDiagnostics()}>{exporting ? '导出中…' : '导出诊断日志'}</button>
               </div>
             </section>
-            <section style={sectionStyle}>
-              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>DSH 工具</h3>
-              <label style={labelStyle}>
-                <span><input type="checkbox" checked={settings.tools.enabled} onChange={(event: ChangeEvent<HTMLInputElement>) => update({ tools: { ...settings.tools, enabled: event.target.checked } })} /> 允许外部后端调用 DSH 工具</span>
-              </label>
-              <label style={labelStyle}>允许的工具（逗号分隔）
-                <input style={inputStyle} value={settings.tools.allow.join(', ')} onChange={event => update({ tools: { ...settings.tools, allow: event.target.value.split(',').map(item => item.trim()).filter(Boolean) } })} placeholder="skill, read, grep, glob" />
-              </label>
-              <p style={{ margin: 0, color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, lineHeight: '17px' }}>
+            <section style={cardStyle}>
+              <div style={cardHeadStyle}>
+                <span style={accentBarStyle('#4D6BFE')} />
+                <h3 style={cardTitleStyle}>DSH 工具</h3>
+              </div>
+              <Switch
+                checked={settings.tools.enabled}
+                accent="#4D6BFE"
+                label="允许外部后端调用 DSH 工具"
+                onToggle={(next: boolean) => update({ tools: { ...settings.tools, enabled: next } })}
+              />
+              <div style={{ display: 'grid', gap: 14 }}>
+                <label style={labelStyle}>允许的工具（逗号分隔）
+                  <input style={inputStyle} value={settings.tools.allow.join(', ')} onChange={event => update({ tools: { ...settings.tools, allow: event.target.value.split(',').map(item => item.trim()).filter(Boolean) } })} placeholder="skill, read, grep, glob" />
+                </label>
+              </div>
+              <p style={cardHintStyle}>
                 开启后，外部后端可以调用上面列出的 DSH 工具；工具执行仍受 DSH 权限与沙箱限制。
               </p>
             </section>
@@ -1396,7 +1729,7 @@ export function ConfigSection({ panel, control, services }: {
       </div>
 
       <div style={actionBarStyle}>
-        <button type="button" style={buttonStyle} disabled={saving || !dirty} onClick={() => void save()}>{saving ? '保存中…' : '保存'}</button>
+        <button type="button" style={primaryButtonStyle()} disabled={saving || !dirty} onClick={() => void save()}>{saving ? '保存中…' : '保存'}</button>
         <span role="status" style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
           {message !== '' ? message : dirty ? '有未保存的修改' : ''}
         </span>
@@ -1453,7 +1786,7 @@ export function apply(ctx: Context): void {
       ], snapshot.revision)
     },
   }
-  const services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike } = {
+  const services: { sessions?: SessionsService; modelDirectories?: ModelDirectoryResolver; uiWorkspace?: UiWorkspaceLike; workspaces?: WorkspacesLike } = {
     sessions: bridge.sessions,
     modelDirectories: bridge.modelDirectories,
   }
@@ -1508,6 +1841,11 @@ export function apply(ctx: Context): void {
   // uiWorkspace 是可选依赖（旧版宿主可能缺失）：拿到后补进 services 引用。
   bridge.inject(['uiWorkspace'], child => {
     services.uiWorkspace = child.uiWorkspace
+  })
+
+  // workspaces 同为可选依赖：用于把后端会话导入落进匹配的侧边栏 Workspace 分组。
+  bridge.inject(['workspaces'], child => {
+    services.workspaces = child.workspaces
   })
 
   bridge.inject(['sidebarRightTabs', 'slots'], child => {
