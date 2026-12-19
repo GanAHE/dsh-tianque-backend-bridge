@@ -127,6 +127,8 @@ export interface BackendProvider {
   setModel(model: string): Promise<void>
   setThinking(level: string): Promise<void>
   setPlanMode(enabled: boolean): Promise<void>
+  /** 运行中插话（steer）：把文本送进进行中的后端回合。仅支持的后端实现（当前 OMP）。 */
+  steer?(text: string, images?: Array<{ data: string; mimeType: string }>): Promise<void>
   handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision>
   getUsage(): Promise<BackendUsage | undefined>
   getContextUsage(): Promise<BackendContextUsage | undefined>

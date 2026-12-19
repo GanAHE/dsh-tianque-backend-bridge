@@ -17,6 +17,35 @@
 - 新增 `test/omp-config.test.mjs` 6 条：列表解析+脱敏+缓存/force、set 序列化与键校验、
   敏感键不回显、reset、值序列化、失败错误可读。
 
+### 新增：运行中插话（steer）转发到 OMP
+
+- 现象：DSH 里 OMP 回合进行中发送「插话」（steer，inbox next-step）要等整个 OMP 回合
+  结束才会被 DSH 当新一步 claim——桥接的一个 DSH step 等于一整轮 OMP prompt，插话
+  退化成排队。
+- 修复：`OmpRpcClient` / `OmpBackendProvider` 新增 `steer(text, images)` → OMP RPC
+  `steer`（`rpc-types` 原生 `steer` 命令，运行中注入当前回合）；`BackendProvider`
+  增加可选 `steer?`（目前仅 OMP 实现）。
+- 适配器在 `stream()` 期间登记 `activeSteers[sessionId]`，监听 DSH
+  `agent/inbox/inserted`：消息进 `next-step`（steer）且来源为 `user` 时立即转发给后端，
+  成功后从 DSH inbox 移除并补记 `user/message`（避免回合结束后被再次 claim 重发）；
+  转发失败保留在 inbox，退回排队语义。`next-turn`（followup）与注入类来源不转发。
+- 新增 `test/steer-forward.test.mjs` 2 条：运行中 steer 转发/移除/补记，以及
+  followup 与非 user 来源不触发转发。
+
+### 修复：DSH 权限预设映射到后端审批（只读/完全访问/切换失效）
+
+- `PermissionBridge` 按 DSH 会话权限预设（`permissionPresets.current/resolve`）判定：
+  - `danger-full-access + never` → 直接放行（原有逻辑保留）；
+  - `read-only` 沙箱 → 后端主动发起的审批请求一律拒绝（只读类工具后端本就免审批，
+    会问的都是写/执行类；原先会弹 DSH 审批，用户误点允许即可写工作区外）；
+  - 其余（`workspace-write + ask`）走 DSH 审批弹窗。
+- 审批卡片 reason 增加工作目录（`agent.session.header.cwd`）与「始终允许」提示语，
+  并注明切换权限预设后重新询问。
+- 「始终允许」缓存由 `Set` 改为 `Map<key, 预设签名>`：同一预设下同名工具免重复弹窗，
+  切换预设后旧缓存自动失效。
+- 新增 `test/permission-preset.test.mjs` 5 条：完全访问免问、只读拒绝、审批理由含
+  工具信息+工作目录、预设切换使缓存失效、cancel/rejected/unavailable 映射。
+
 ### 修复：OMP 更新卡片无效，改走 OMP 自更新通道
 
 - 现象：OMP 的「版本与更新」卡片只有当前版本、无最新版本且无更新按钮；填了包名也判错。

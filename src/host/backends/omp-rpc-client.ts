@@ -444,6 +444,14 @@ export class OmpRpcClient extends EventEmitter {
     }
   }
 
+  /** 运行中插话：把消息送进当前正在跑的 OMP 回合（RPC `steer`）。 */
+  async steer(text: string, images: Array<{ data: string; mimeType: string }> = []): Promise<void> {
+    await this.request('steer', {
+      message: text,
+      ...(images.length === 0 ? {} : { images: images.map(image => ({ type: 'image', data: image.data, mimeType: image.mimeType })) }),
+    })
+  }
+
   async cancel(): Promise<void> {
     await this.request('abort').catch(() => undefined)
   }

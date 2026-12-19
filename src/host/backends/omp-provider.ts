@@ -257,6 +257,12 @@ export class OmpBackendProvider implements BackendProvider {
     this.session.planMode = enabled
   }
 
+  /** 运行中插话（steer）：把文本送进正在跑的 OMP 回合。 */
+  async steer(text: string, images: Array<{ data: string; mimeType: string }> = []): Promise<void> {
+    if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
+    await this.client.steer(text, images)
+  }
+
   async handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision> {
     const decision = this.options.resolvePermission === undefined
       ? { kind: 'reject', scope: 'once' } as const

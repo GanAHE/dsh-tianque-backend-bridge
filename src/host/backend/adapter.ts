@@ -35,6 +35,36 @@ interface AgentsRegistry {
   list?(): readonly unknown[]
 }
 
+/** DSH inbox 消息的宽松视图（只用于运行中插话转发，避免耦合具体类型）。 */
+interface SteerMessageLike {
+  id: string
+  source?: { kind?: unknown }
+  content?: readonly unknown[]
+}
+
+/** 进行中后端 prompt 的插话入口。 */
+interface ActiveSteer {
+  steer(text: string, images: Array<{ data: string; mimeType: string }>): Promise<void>
+}
+
+/** 抽取 user 消息的文本与图片块（extractPrompt 与插话转发共用）。 */
+function contentOf(content: readonly unknown[] | undefined): { text: string; images: Array<{ data: string; mimeType: string }> } {
+  const text: string[] = []
+  const images: Array<{ data: string; mimeType: string }> = []
+  for (const raw of content ?? []) {
+    const block = raw as { type?: string; text?: string; attachment?: unknown } | undefined
+    if (block === undefined) continue
+    if (block.type === 'text' && typeof block.text === 'string') text.push(block.text)
+    if (block.type === 'image') {
+      const attachment = block.attachment as { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown } | undefined
+      const data = typeof attachment?.data === 'string' ? attachment.data : typeof attachment?.base64 === 'string' ? attachment.base64 : undefined
+      const mimeType = typeof attachment?.mimeType === 'string' ? attachment.mimeType : typeof attachment?.mime_type === 'string' ? attachment.mime_type : 'image/png'
+      if (data !== undefined) images.push({ data, mimeType })
+    }
+  }
+  return { text: text.join('\n'), images }
+}
+
 /** ds-bot 的 cache affinity key 生成算法（cache-key.js: stableCacheKey）。 */
 function sessionCacheKey(sessionId: string): string {
   const prefix = 'h:session'
@@ -124,6 +154,8 @@ export class BackendAdapter extends LlmAdapter {
   private readonly usageRejected = new Set<string>()
   /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
   private readonly contextUsed = new Map<string, number>()
+  /** 进行中的后端 prompt 的插话入口（sessionId → steer）。 */
+  private readonly activeSteers = new Map<string, ActiveSteer>()
   private readonly permissions: PermissionBridge
   /** 后端工具调用的只读投影：界面显示卡片，DSH 不重复执行。 */
   private readonly toolJournal: BackendToolJournal
@@ -160,6 +192,49 @@ export class BackendAdapter extends LlmAdapter {
       }
       void this.closeBridge(sessionId)
     })
+    // DSH 运行中插话（steer）：插入 inbox next-step 的用户消息 → 立即转发给可 steer 的后端（OMP）。
+    ctx.on('agent/inbox/inserted', (payload) => {
+      void this.forwardSteer(payload as unknown as { agent: Agent; message: SteerMessageLike })
+    })
+  }
+
+  /**
+   * 把 DSH 运行中插话（steer）转发给后端，避免只能在回合结束后当新 prompt 处理。
+   *
+   * DSH steer 把消息放进 inbox.nextStep，回合边界（当前 step 结束后）才被 claim。
+   * 桥接的一个 step 是一整个 OMP prompt，等不到边界 → 这里在消息进入 nextStep 时
+   * 立即调用后端 steer（OMP RPC `steer`），让后端在自己的回合内响应。
+   *
+   * 转发成功后把消息从 inbox 移除并补记 user/message，避免回合结束后 DSH 再把它
+   * 当作新一步 claim 而重复发给后端；转发失败保留在 inbox，退回普通排队语义。
+   */
+  private async forwardSteer(payload: { agent: Agent; message: SteerMessageLike }): Promise<void> {
+    const agent = payload?.agent
+    const message = payload?.message
+    if (agent === undefined || message === undefined) return
+    if (message.source?.kind !== 'user') return
+    const sessionId = String(agent.id)
+    const handler = this.activeSteers.get(sessionId)
+    if (handler === undefined) return
+    const inbox = (agent as unknown as { inbox?: { nextStep?: readonly SteerMessageLike[]; remove?: (id: string) => boolean } }).inbox
+    if (inbox?.nextStep === undefined || !inbox.nextStep.some(entry => entry.id === message.id)) return
+    if (typeof inbox.remove !== 'function') return
+    const input = contentOf(message.content)
+    if (input.text.trim() === '' && input.images.length === 0) return
+    try {
+      await handler.steer(input.text, input.images)
+    } catch (error) {
+      recordEvent('adapter', `steer forward failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    inbox.remove(message.id)
+    try {
+      const session = agent.session as unknown as { append?: (type: string, data: unknown, opts?: unknown) => unknown }
+      session.append?.('user/message', message, { surfaceOp: 'append' })
+    } catch {
+      // 补记用户消息失败不影响已送达后端的插话。
+    }
+    recordEvent('adapter', `steer forwarded session=${sessionId} chars=${input.text.length}`)
   }
 
   /** 取 agents 注册表（root 优先，回退插件 isolate；兼容旧宿主）。 */
@@ -379,30 +454,41 @@ export class BackendAdapter extends LlmAdapter {
       await this.store.update(sessionId, { planMode: plan })
     }
     const translator = new BackendStreamTranslator()
-    for await (const event of provider.prompt({ text: promptText, images: prompt.images, signal })) {
-      debug(`stream event ${event.type}`)
-      if (event.type === 'permission') {
-        await provider.handlePermission(event.request)
-        continue
-      }
-      if (event.type === 'context') {
-        this.contextUsed.set(sessionId, event.usage.used)
-        continue
-      }
-      // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
-      this.toolJournal.record(sessionId, event, { provider: options.provider, model })
-      for (const chunk of translator.push(event)) {
-        if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
-          // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
-          const corrected = correctedUsage(chunk.usage, this.contextUsed.get(sessionId))
-          if (!this.usageRejected.has(sessionId)) {
-            this.usageRejected.add(sessionId)
-            recordEvent('adapter', `usage replaced: aggregate ${chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0)} tokens > contextWindow ${String(modelContextWindow)} for ${options.provider}/${model}${corrected === undefined ? ' (dropped)' : ` -> contextUsed ${corrected.inputTokens}`}`)
-          }
-          if (corrected !== undefined) yield { type: 'usage', usage: corrected }
+    // 后端支持运行中插话时，登记活跃入口供 inbox steer 事件转发。
+    const steerHandler: ActiveSteer | undefined = typeof provider.steer === 'function'
+      ? { steer: (text, images) => provider.steer!(text, images) }
+      : undefined
+    if (steerHandler !== undefined) this.activeSteers.set(sessionId, steerHandler)
+    try {
+      for await (const event of provider.prompt({ text: promptText, images: prompt.images, signal })) {
+        debug(`stream event ${event.type}`)
+        if (event.type === 'permission') {
+          await provider.handlePermission(event.request)
           continue
         }
-        yield chunk
+        if (event.type === 'context') {
+          this.contextUsed.set(sessionId, event.usage.used)
+          continue
+        }
+        // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
+        this.toolJournal.record(sessionId, event, { provider: options.provider, model })
+        for (const chunk of translator.push(event)) {
+          if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
+            // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
+            const corrected = correctedUsage(chunk.usage, this.contextUsed.get(sessionId))
+            if (!this.usageRejected.has(sessionId)) {
+              this.usageRejected.add(sessionId)
+              recordEvent('adapter', `usage replaced: aggregate ${chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0)} tokens > contextWindow ${String(modelContextWindow)} for ${options.provider}/${model}${corrected === undefined ? ' (dropped)' : ` -> contextUsed ${corrected.inputTokens}`}`)
+            }
+            if (corrected !== undefined) yield { type: 'usage', usage: corrected }
+            continue
+          }
+          yield chunk
+        }
+      }
+    } finally {
+      if (steerHandler !== undefined && this.activeSteers.get(sessionId) === steerHandler) {
+        this.activeSteers.delete(sessionId)
       }
     }
     debug('stream finalize')
@@ -567,18 +653,7 @@ function extractPrompt(messages: readonly RequestMessage[]): { text: string; ima
     const message = messages[index]
     if (message?.role !== 'user') continue
     if ('source' in message && message.source !== undefined && message.source.kind !== 'user') continue
-    const text: string[] = []
-    const images: Array<{ data: string; mimeType: string }> = []
-    for (const block of message.content) {
-      if (block.type === 'text') text.push(block.text)
-      if (block.type === 'image') {
-        const attachment = block.attachment as unknown as { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown }
-        const data = typeof attachment.data === 'string' ? attachment.data : typeof attachment.base64 === 'string' ? attachment.base64 : undefined
-        const mimeType = typeof attachment.mimeType === 'string' ? attachment.mimeType : typeof attachment.mime_type === 'string' ? attachment.mime_type : 'image/png'
-        if (data !== undefined) images.push({ data, mimeType })
-      }
-    }
-    return { text: text.join('\n'), images }
+    return contentOf(message.content as readonly unknown[])
   }
   return { text: '', images: [] }
 }
