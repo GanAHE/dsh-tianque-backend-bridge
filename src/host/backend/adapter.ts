@@ -59,6 +59,39 @@ export function resolveCacheSessionId(raw: string, candidateIds: readonly string
   return undefined
 }
 
+/**
+ * 收集用户显式 `/技能名` 触发时，DSH 注入的 `<skill_content>` 文本。
+ *
+ * dsh-tool-skill 的 `agent/pre-step` 钩子会解析用户消息里的 `/name` 手势，
+ * 注入 source.kind === 'skill-invocation' 的 user 消息（渲染好的 skill 正文）。
+ * 桥接适配器原先只提取 source.kind === 'user' 的消息，这类注入会被跳过，
+ * 结果 OMP 只看到字面 `/name` 文本、拿不到技能正文；这里把它们找回来交给后端。
+ *
+ * 只取「最后一条 assistant 消息之后」的注入：注入消息会被 DSH 写进会话历史，
+ * 后续步骤里仍能读到，但它已经随上一轮 assistant 回复消费过了，不需要重发。
+ */
+export function skillInvocationsOf(messages: readonly RequestMessage[]): string[] {
+  let lastAssistant = -1
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === 'assistant') {
+      lastAssistant = index
+      break
+    }
+  }
+  const texts: string[] = []
+  for (let index = lastAssistant + 1; index < messages.length; index++) {
+    const message = messages[index]
+    if (message?.role !== 'user' || !('source' in message) || message.source === undefined) continue
+    if ((message.source as { kind?: unknown }).kind !== 'skill-invocation') continue
+    const text = message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+      .join('\n')
+      .trim()
+    if (text !== '' && !texts.includes(text)) texts.push(text)
+  }
+  return texts
+}
+
 function debug(line: string): void {
   if (process.env.TIANQUE_BRIDGE_DEBUG !== '1') return
   try {
@@ -323,11 +356,13 @@ export class BackendAdapter extends LlmAdapter {
       .catch(() => undefined)
     const prompt = extractPrompt(options.messages)
     const skillContext = toolBridge?.hasTool('skill') === true ? skillCatalogOf(options.messages) : undefined
+    const skillInvocations = skillInvocationsOf(options.messages)
     const notice = this.legacyNotice.get(sessionId)
     if (notice !== undefined) this.legacyNotice.delete(sessionId)
     const promptText = [
       ...(notice === undefined ? [] : [notice]),
       ...(skillContext === undefined || this.sentSkillContext.get(sessionId) === skillContext ? [] : [skillContext]),
+      ...skillInvocations,
       prompt.text,
     ].filter(part => part !== '').join('\n\n')
     if (skillContext !== undefined && this.sentSkillContext.get(sessionId) !== skillContext) {

@@ -2,6 +2,23 @@
 
 本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
 
+## Unreleased
+
+### 修复：`/技能名` 显式引用在 OMP/OpenCode 后端不生效
+
+- 现象：在 DSH 输入框里用 `/技能名` 显式调用技能，OMP/OpenCode 后端只收到字面文本，
+  拿不到技能正文（模型驱动的 `skill` 工具调用正常，是用户显式引用失效）。
+- 根因：DSH `dsh-tool-skill` 的 `agent/pre-step` 钩子会扫描用户消息里的 `/name` 手势，
+  注入 `source.kind === 'skill-invocation'` 的 `<skill_content>` user 消息
+  （`@deepseek-ai/dsh-tool-skill/lib/index.js:842-875`、`SKILL_GESTURE:1044`）；
+  桥接适配器 `extractPrompt()` 只取 `source.kind === 'user'` 的消息，`skillCatalogOf()`
+  只认 `skill-catalog`，`skill-invocation` 注入被整体跳过。
+- 修复：`adapter.ts` 新增 `skillInvocationsOf()`，把最后一条 assistant 消息之后注入的
+  `skill-invocation` 文本并入发给后端的 promptText；注入消息虽在后续步骤的历史里，
+  但已在 assistant 回复之前消费过，按无状态规则不再重发（插件重载也不重发）。
+- 新增 `test/skill-invocation.test.mjs`：注入收集、忽略普通/catalog/plugin 来源、
+  去重保序、忽略已消费注入、stream 集成验证首次注入且后续步骤不重发，共 6 条。
+
 ## 0.0.11 — 2026-12-17
 
 ### 修复：OMP 后端会话模型未下发
