@@ -185,6 +185,7 @@ export class BackendAdapter extends LlmAdapter {
       this.legacyNotice.delete(sessionId)
       this.usageRejected.delete(sessionId)
       this.contextUsed.delete(sessionId)
+      this.activeSteers.delete(sessionId)
       const provider = this.providers.get(sessionId)
       if (provider !== undefined) {
         this.providers.delete(sessionId)
@@ -385,14 +386,65 @@ export class BackendAdapter extends LlmAdapter {
     }
   }
 
-  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    if (options.sessionId === undefined) throw new Error('backend bridge requires a session id')
-    if (options.purpose !== undefined) {
-      throw new LlmError(`backend bridge does not serve auxiliary model requests (${String(options.purpose)})`, 'UNSUPPORTED_OPTION')
+  /**
+   * 辅助请求（压缩摘要 / 标题生成）：用临时会话执行，把完整 messages 渲染成文本发给后端，
+   * 不写 store、不建工具桥、不碰主会话绑定。DSH 压缩器会把 replay 前缀 + 指令一起发过来，
+   * 这里必须把所有消息都带上，不能只取最后一条用户消息。
+   */
+  private async *streamAuxiliary(options: GenerateOptions, backend: BackendId): AsyncIterable<StreamChunk> {
+    const provider = this.registry.create(backend)
+    try {
+      if (typeof provider.promptOnce !== 'function') {
+        throw new LlmError(`backend ${backend} does not support auxiliary requests (${String(options.purpose)})`, 'UNSUPPORTED_OPTION')
+      }
+      const agent = options.sessionId === undefined ? undefined : this.resolveSession(String(options.sessionId))?.agent
+      const cwd = (agent?.session as unknown as { header?: { cwd?: string } } | undefined)?.header?.cwd ?? process.cwd()
+      const text: string[] = []
+      const images: Array<{ data: string; mimeType: string }> = []
+      for (const message of options.messages) {
+        const parts = message.content
+          .flatMap(block => block.type === 'text' ? [block.text] : [])
+          .filter(part => part !== '')
+        if (parts.length > 0) text.push(`${message.role}: ${parts.join('\n')}`)
+        for (const block of message.content) {
+          if (block.type !== 'image') continue
+          const attachment = block.attachment as unknown as { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown }
+          const data = typeof attachment?.data === 'string' ? attachment.data : typeof attachment?.base64 === 'string' ? attachment.base64 : undefined
+          if (data === undefined) continue
+          const mimeType = typeof attachment?.mimeType === 'string' ? attachment.mimeType : typeof attachment?.mime_type === 'string' ? attachment.mime_type : 'image/png'
+          images.push({ data, mimeType })
+        }
+      }
+      const promptText = text.join('\n\n')
+      if (promptText === '' && images.length === 0) throw new Error('backend bridge received an empty auxiliary prompt')
+      const signal = options.signal ?? new AbortController().signal
+      recordEvent('adapter', `auxiliary ${String(options.purpose)} backend=${backend} model=${options.model} chars=${promptText.length}`)
+      const translator = new BackendStreamTranslator()
+      for await (const event of provider.promptOnce({
+        text: promptText,
+        images,
+        signal,
+        model: options.model,
+        cwd,
+        ...(options.reasoningEffort === undefined ? {} : { thinking: String(options.reasoningEffort) }),
+      })) {
+        for (const chunk of translator.push(event)) yield chunk
+      }
+      for (const chunk of translator.finalize()) yield chunk
+    } finally {
+      await provider.dispose().catch(() => undefined)
     }
-    debug(`stream start provider=${options.provider} model=${options.model} session=${String(options.sessionId)}`)
+  }
+
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const requested = backendOfProvider(options.provider)
     if (requested === undefined) throw new Error(`unknown backend route: ${options.provider}`)
+    if (options.purpose !== undefined) {
+      yield* this.streamAuxiliary(options, requested)
+      return
+    }
+    if (options.sessionId === undefined) throw new Error('backend bridge requires a session id')
+    debug(`stream start provider=${options.provider} model=${options.model} session=${String(options.sessionId)}`)
     const resolved = this.resolveSession(String(options.sessionId))
     if (resolved === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
     const { agent, sessionId } = resolved
@@ -434,8 +486,12 @@ export class BackendAdapter extends LlmAdapter {
     const skillInvocations = skillInvocationsOf(options.messages)
     const notice = this.legacyNotice.get(sessionId)
     if (notice !== undefined) this.legacyNotice.delete(sessionId)
+    const planNotice = this.planModeOf(agent)
+      ? 'Plan mode is active: plan before executing, and do not modify files or run mutating commands until the user approves the plan.'
+      : undefined
     const promptText = [
       ...(notice === undefined ? [] : [notice]),
+      ...(planNotice === undefined ? [] : [planNotice]),
       ...(skillContext === undefined || this.sentSkillContext.get(sessionId) === skillContext ? [] : [skillContext]),
       ...skillInvocations,
       prompt.text,
@@ -448,7 +504,7 @@ export class BackendAdapter extends LlmAdapter {
     const signal = options.signal ?? new AbortController().signal
     await provider.setModel(model)
     if (thinking !== undefined) await provider.setThinking(thinking)
-    const plan = this.planModeOf(agent)
+    const plan = planNotice !== undefined
     await provider.setPlanMode(plan)
     if (this.store.get(sessionId)?.planMode !== plan) {
       await this.store.update(sessionId, { planMode: plan })

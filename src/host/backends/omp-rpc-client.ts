@@ -333,27 +333,16 @@ export class OmpRpcClient extends EventEmitter {
     await this.request('set_thinking_level', { level })
   }
 
+  /**
+   * OMP 的 plan mode 只有 TUI 入口（`/plan` 是 `handleTui` 命令，RPC 文本模式不认）。
+   * 在 RPC 下发 `/plan` 会被当成普通提示词发给模型——实测 OMP 日志出现
+   * `Model request preparation`——等于污染模型输入。
+   *
+   * 因此这里不再下发斜杠命令：plan 语义由适配器以提示段落告知后端（见 adapter 的
+   * planNotice），DSH 侧的 plan 状态仍由宿主自行执行工具限制。
+   */
   async setPlanMode(_enabled: boolean): Promise<void> {
-    await this.runLocalCommand('/plan')
-  }
-
-  private async runLocalCommand(command: string): Promise<void> {
-    const id = `local-${++this.nextId}`
-    let completed = false
-    const onFrame = (frame: Record<string, unknown>): void => {
-      if (frame.type === 'prompt_result' && frame.id === id && frame.agentInvoked === false) completed = true
-      if (frame.type === 'response' && frame.id === id) {
-        const data = frame.data
-        if (data !== null && typeof data === 'object' && (data as Record<string, unknown>).agentInvoked === false) completed = true
-      }
-    }
-    this.on('frame', onFrame)
-    try {
-      await this.request('prompt', { message: command, id })
-      if (!completed) await new Promise<void>(resolve => setTimeout(resolve, 100))
-    } finally {
-      this.off('frame', onFrame)
-    }
+    // 刻意为空：见上方说明。
   }
 
   async getUsage(): Promise<BackendUsage | undefined> {

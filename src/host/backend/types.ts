@@ -129,6 +129,11 @@ export interface BackendProvider {
   setPlanMode(enabled: boolean): Promise<void>
   /** 运行中插话（steer）：把文本送进进行中的后端回合。仅支持的后端实现（当前 OMP）。 */
   steer?(text: string, images?: Array<{ data: string; mimeType: string }>): Promise<void>
+  /**
+   * 一次性请求（会话标题、上下文压缩摘要等辅助模型调用）：用独立的临时会话执行，
+   * 不写入主后端会话历史。仅支持的后端实现（当前 OMP）。
+   */
+  promptOnce?(input: BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<BackendEvent>
   handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision>
   getUsage(): Promise<BackendUsage | undefined>
   getContextUsage(): Promise<BackendContextUsage | undefined>

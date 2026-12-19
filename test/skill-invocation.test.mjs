@@ -139,3 +139,92 @@ test('stream forwards DSH skill-invocation content to the backend prompt once', 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+// ---- auxiliary（purpose）请求：走 promptOnce，不污染主会话 ----
+test('purpose requests use promptOnce on a fresh provider and render all messages', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-aux-test-'))
+  try {
+    const seen = { once: [], prompts: 0, disposed: 0 }
+    const auxProvider = {
+      id: 'omp',
+      async listModels() { return [] },
+      async createSession() { throw new Error('aux should not create a main session') },
+      async resumeSession() { throw new Error('aux should not resume a main session') },
+      async * prompt() { throw new Error('aux should not use main prompt') },
+      async * promptOnce(input) {
+        seen.once.push(input)
+        yield { type: 'text-delta', text: 'summary' }
+        yield { type: 'complete', stopReason: 'completed' }
+      },
+      async cancel() {},
+      async setModel() {}, async setThinking() {}, async setPlanMode() {},
+      async handlePermission() { return { kind: 'allow', scope: 'once' } },
+      async getUsage() { return undefined }, async getContextUsage() { return undefined },
+      async dispose() { seen.disposed += 1 },
+    }
+    const listeners = new Map()
+    const agent = { id: 'session-1', session: { id: 'session-1', header: { cwd: 'D:/workspace' }, deriveMessages: () => [] } }
+    const ctx = {
+      on(name, fn) { const list = listeners.get(name) ?? []; list.push(fn); listeners.set(name, list); return () => {} },
+      get(name) { return name === 'agents' ? { get: () => agent, list: () => [agent] } : undefined },
+      logger: { warn() {}, info() {}, error() {} }, emit() {},
+    }
+    const registry = new BackendRegistry({})
+    registry.register({ id: 'omp', create: () => auxProvider })
+    const store = new BackendSessionStore(join(dir, 'sessions.json'))
+    const adapter = new BackendAdapter(ctx, registry, store, {})
+    const messages = [
+      { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '前半段对话' }] },
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'tianque-omp', model: 'm' }, content: [{ type: 'text', text: '回答' }] },
+      { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'COMPACTION_INSTRUCTION' }] },
+    ]
+    const chunks = []
+    for await (const chunk of adapter.stream({
+      provider: 'tianque-omp', model: 'laptop/qwen', sessionId: 'session-1',
+      messages, purpose: 'compaction',
+    })) chunks.push(chunk)
+    assert.equal(seen.once.length, 1)
+    assert.equal(seen.once[0].cwd, 'D:/workspace')
+    // 所有消息都带上（不是只取最后一条）
+    assert.ok(seen.once[0].text.includes('前半段对话'))
+    assert.ok(seen.once[0].text.includes('回答'))
+    assert.ok(seen.once[0].text.includes('COMPACTION_INSTRUCTION'))
+    assert.equal(seen.prompts, 0)
+    assert.equal(seen.disposed, 1)
+    const joined = chunks.map(c => c.type === 'text-delta' ? c.text : '').join('')
+    assert.equal(joined, 'summary')
+    assert.ok(chunks.some(c => c.type === 'finish'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('purpose requests on a backend without promptOnce fail with a clear error', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-aux-test-'))
+  try {
+    const provider = {
+      id: 'omp',
+      async listModels() { return [] },
+      async createSession() { return { id: 'x', backend: 'omp', model: '', planMode: false } },
+      async resumeSession() { throw new Error('unused') },
+      async * prompt() { yield { type: 'complete', stopReason: 'completed' } },
+      async cancel() {}, async setModel() {}, async setThinking() {}, async setPlanMode() {},
+      async handlePermission() { return { kind: 'allow', scope: 'once' } },
+      async getUsage() { return undefined }, async getContextUsage() { return undefined },
+      async dispose() {},
+    }
+    const ctx = { on() { return () => {} }, get() { return undefined }, logger: { warn() {}, info() {}, error() {} }, emit() {} }
+    const registry = new BackendRegistry({})
+    registry.register({ id: 'omp', create: () => provider })
+    const adapter = new BackendAdapter(ctx, registry, new BackendSessionStore(join(dir, 's.json')), {})
+    await assert.rejects(async () => {
+      for await (const _c of adapter.stream({
+        provider: 'tianque-omp', model: 'm', sessionId: 'session-1',
+        messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'x' }] }],
+        purpose: 'session-title',
+      })) { /* drain */ }
+    }, /does not support auxiliary requests/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

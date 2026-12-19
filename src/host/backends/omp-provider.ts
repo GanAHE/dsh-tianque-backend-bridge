@@ -227,6 +227,21 @@ export class OmpBackendProvider implements BackendProvider {
     if (usage !== undefined) yield { type: 'usage', usage }
   }
 
+  /**
+   * 辅助请求（标题/压缩摘要）：用 `--no-session` 的临时进程执行，不污染主会话历史。
+   * 用完即关；不碰 this.client / this.session。
+   */
+  async *promptOnce(input: import('../backend/types.js').BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<import('../backend/types.js').BackendEvent> {
+    const client = await this.open(input.cwd, true)
+    try {
+      if (input.model !== '' && input.model !== undefined) await client.setModel(input.model)
+      if (input.thinking !== undefined) await client.setThinking(input.thinking)
+      yield* client.prompt(input.text, input.images ?? [], input.signal, 'auxiliary')
+    } finally {
+      await client.close()
+    }
+  }
+
   async cancel(): Promise<void> {
     await this.client?.cancel()
   }

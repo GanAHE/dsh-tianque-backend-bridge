@@ -4,6 +4,37 @@
 
 ## Unreleased
 
+### 修复：OMP 的 plan 模式切换被当成提示词发给模型
+
+- 现象：会话进入 plan 模式时，后端模型会收到一条多余的 `/plan` 用户输入。
+- 根因：OMP 的 `/plan` 是 **TUI-only** 内置命令（`builtin-modes.ts` 的 spec 只有
+  `handleTui`，没有文本模式 `handle`）；RPC 文本模式下
+  `executeAcpBuiltinSlashCommand` 因缺少 `handle` 返回 false，`/plan` 被
+  `session.prompt(text)` 原样发给模型——实测 OMP 日志出现
+  `Model request preparation`（inputMessages:1）证实模型确实收到了它。
+- 修复：`OmpRpcClient.setPlanMode()` 不再下发 `/plan`（保留为空操作，ACP 后端
+  仍走各自实现）；plan 语义改由适配器以提示段落告知后端
+  （`Plan mode is active: ...`，`adapter.ts` 的 `planNotice`）。
+- 新增 `test/plan-mode.test.mjs` 2 条：plan 激活时后端 prompt 带 plan 提示且不再下发
+  斜杠命令；未激活时不带提示。
+
+### 修复：DSH 辅助模型请求（压缩摘要 / 标题）在后端被拒绝
+
+- 现象：OMP/OpenCode 会话触发上下文压缩时，`dsh-compaction-basic` 发
+  `purpose: 'compaction'` 的 `ctx.llm.stream()`，桥接适配器一律抛
+  `UNSUPPORTED_OPTION` → 摘要生成失败，长会话无法压缩。
+- 修复：`BackendProvider` 新增可选 `promptOnce`（临时会话执行辅助请求，不写主会话历史）；
+  `OmpBackendProvider.promptOnce` 用 `--no-session` 的临时进程，设置模型/档位后 prompt 并关闭。
+  `adapter.stream()` 遇到 `purpose` 时改走 `streamAuxiliary()`：把**全部 messages**（含
+  replay 前缀与压缩指令，而不只是最后一条用户消息）渲染成文本发给后端，用
+  `BackendStreamTranslator` 投影成 StreamChunk；不建工具桥、不碰 store 绑定与主会话。
+  不支持 `promptOnce` 的后端（当前 ACP）仍明确报 `UNSUPPORTED_OPTION`。
+- 修复：`agent/disposed` 回调补清 `activeSteers`（插话活跃入口），避免 agent 释放后残留。
+- 新增 `test/skill-invocation.test.mjs` 2 条：辅助请求渲染全部消息并走 promptOnce/临时
+  provider 释放、不支持时清晰报错。
+- 说明：plan/subagent 事件在 DSH 架构里本就不通过 StreamChunk 传递（DSH 原生 ACP 同样
+  走 subagents 服务与会话事件），故不做违反契约的投影。
+
 ### 优化：OMP 控制台「模型」分区排版 + 上游模型发现
 
 - 模型列表改为 provider 分组卡片（响应式双列，滚动区限高 320），每组独立全选/取消，
