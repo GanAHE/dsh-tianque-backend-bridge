@@ -59,6 +59,29 @@
 - 分段 Tab 控件与键盘左右切换、主/次按钮分层保留；样式仍全部走宿主主题变量加回退
   值，行悬停与操作按钮悬停经面板根注入的小样式标签实现（内联样式无法表达伪类）。
 
+### 修复：ds-bot 改写 sessionId 导致 `agent is not live`
+
+- 现象：DSH 会话选中 OMP/OpenCode 路由后立刻「本轮运行失败
+  `agent is not live: h:session:<hash>`」，每个新会话都复现；后端从未收到请求。
+- 根因：**ds-bot 0.4.13 的 `llm/stream` 钩子 `cacheAffinitySession`**
+  （`src/host/chatgpt.js:104-134`）会把所有非本地路由的请求 `options.sessionId`
+  改写成 `stableCacheKey('session', sessionId)` 的 cache affinity key
+  （`src/host/cache-key.js` → `h:session:<sha256 前 54 位>`），再重入
+  `ctx.llm.stream(rewritten)`。它只豁免 `isLocalAgentRoute(provider)`
+  （`local-*` 前缀），桥接注册的 `tianque-omp` / `tianque-opencode` 不在名单，
+  适配器收到的 `options.sessionId` 已是改写后的 key，`agents.get()` 恒查不到。
+  实测 `stableCacheKey('session','session-822b3ccc-…')` 与报错 id 逐字符一致。
+- 修复：适配器新增 `resolveSession()`。先按原值 `agents.get()`（常规路径）；
+  取不到且形如 `h:session:<hash>` 时，用同一 sha256 算法对 `agents.list()` 里
+  每个真实 session id 反查，命中即精确还原，后续 store 绑定 / provider 缓存
+  全部改用还原后的真实 sessionId（`resolveCacheSessionId` 导出供测试）。
+- 附带：新增 `src/host/service-access.ts`（rootOf/serviceOf/unwrapService/
+  rootAgentsOf），agents 服务优先从 application root 取、回退 isolate，兼容
+  Cordis 4.x 严格 inject 守卫；诊断导出增加 `extra.agentRegistry`（live agent
+  的 id/sessionId/status）用于同类问题定位。
+- 新增 `test/session-cache-key.test.mjs`（还原、非首候选、非常规 key、无匹配）
+  与 `test/service-access.test.mjs`（7 条兼容路径）。
+
 ## 0.0.10 — 2026-12-13
 
 ### 后端工具调用在界面上可见

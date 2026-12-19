@@ -26,6 +26,38 @@ import { BackendToolJournal } from './tool-journal.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
+import { createHash } from 'node:crypto'
+import { rootAgentsOf, serviceOf, unwrapService } from '../service-access.js'
+
+/** agents 注册表接口：get(id) 取 live agent；list 用于还原被改写的 sessionId。 */
+interface AgentsRegistry {
+  get(id: string): Agent | undefined
+  list?(): readonly unknown[]
+}
+
+/** ds-bot 的 cache affinity key 生成算法（cache-key.js: stableCacheKey）。 */
+function sessionCacheKey(sessionId: string): string {
+  const prefix = 'h:session'
+  const digest = createHash('sha256').update(JSON.stringify(['session', sessionId])).digest('hex').slice(0, 64 - prefix.length - 1)
+  return `${prefix}:${digest}`
+}
+
+/**
+ * 把 ds-bot 改写的 cache-affinity sessionId（`h:session:<hash>`）还原成真实 session id。
+ *
+ * ds-bot 的 `llm/stream` 钩子 `cacheAffinitySession` 会把请求的 `options.sessionId`
+ * 换成 `stableCacheKey('session', sessionId)`（提高 OpenAI KV-cache 命中率），并且只豁免
+ * `local-*` 路由。`tianque-omp` / `tianque-opencode` 不在豁免名单，桥接适配器收到的就是
+ * 改写后的 key，`agents.get()` 必然查不到。这里按同一算法对 agents 表里的真实 id 反查，
+ * 命中即精确还原（sha256 确定性，非启发式匹配）。
+ */
+export function resolveCacheSessionId(raw: string, candidateIds: readonly string[]): string | undefined {
+  if (!raw.startsWith('h:session:')) return undefined
+  for (const id of candidateIds) {
+    if (id !== '' && sessionCacheKey(id) === raw) return id
+  }
+  return undefined
+}
 
 function debug(line: string): void {
   if (process.env.TIANQUE_BRIDGE_DEBUG !== '1') return
@@ -95,6 +127,73 @@ export class BackendAdapter extends LlmAdapter {
       }
       void this.closeBridge(sessionId)
     })
+  }
+
+  /** 取 agents 注册表（root 优先，回退插件 isolate；兼容旧宿主）。 */
+  private agentRegistry(): AgentsRegistry | undefined {
+    return rootAgentsOf<AgentsRegistry>(this.ctx)
+      ?? unwrapService(serviceOf<AgentsRegistry>(this.ctx, 'agents'))
+  }
+
+  /**
+   * 解析请求里的 sessionId 并取对应 live agent。
+   *
+   * - 先按原值直接查 agents.get()（常规路径）。
+   * - 取不到且形如 `h:session:<hash>`（ds-bot `cacheAffinitySession` 改写的 cache key）时，
+   *   用同一算法对 agents 表里的真实 session id 反查，命中即还原。
+   *   还原后后续所有逻辑（store 绑定、provider 缓存）都使用真实 sessionId。
+   */
+  private resolveSession(raw: string): { sessionId: string; agent: Agent } | undefined {
+    const registry = this.agentRegistry()
+    const direct = registry?.get?.(raw)
+    if (direct !== undefined) return { sessionId: raw, agent: direct }
+    let ids: string[] = []
+    try {
+      ids = (registry?.list?.() ?? []).map(entry => {
+        const agent = entry as { id?: unknown; session?: { id?: unknown } }
+        return String(agent?.session?.id ?? agent?.id ?? '')
+      })
+    } catch {
+      ids = []
+    }
+    const restored = resolveCacheSessionId(raw, ids)
+    if (restored !== undefined) {
+      const restoredAgent = registry?.get?.(restored)
+      if (restoredAgent !== undefined) {
+        recordEvent('adapter', `cache-affinity sessionId restored: ${raw} -> ${restored}`)
+        return { sessionId: restored, agent: restoredAgent }
+      }
+    }
+    recordEvent('adapter', `agent lookup missed: id=${raw} agents=${ids.length}`)
+    return undefined
+  }
+
+  /**
+   * 诊断用：列出 root 与 isolate 两处 agents 服务里的 live agent id/status。
+   * 用于定位 `agent is not live` 究竟是作用域隔离还是 id 形态不匹配。
+   */
+  public diagnoseAgents(): Record<string, unknown> {
+    const snapshot = (registry: AgentsRegistry & { list?(): readonly unknown[] } | undefined): unknown => {
+      if (registry === undefined) return 'none'
+      try {
+        if (typeof registry.list !== 'function') return 'no-list'
+        return (registry.list() as Array<{ id?: unknown; session?: { id?: unknown }; status?: unknown }>).map(agent => ({
+          id: String(agent?.id ?? ''),
+          sessionId: String(agent?.session?.id ?? ''),
+          status: agent?.status === undefined ? undefined : String(agent.status),
+        }))
+      } catch (error) {
+        return `error: ${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+    const root = rootAgentsOf<AgentsRegistry>(this.ctx)
+    const local = unwrapService(serviceOf<AgentsRegistry>(this.ctx, 'agents'))
+    return {
+      rootHasAgents: root !== undefined,
+      rootAgents: snapshot(root),
+      localHasAgents: local !== undefined,
+      localAgents: snapshot(local),
+    }
   }
 
   private async closeBridge(sessionId: string): Promise<void> {
@@ -186,9 +285,9 @@ export class BackendAdapter extends LlmAdapter {
     debug(`stream start provider=${options.provider} model=${options.model} session=${String(options.sessionId)}`)
     const requested = backendOfProvider(options.provider)
     if (requested === undefined) throw new Error(`unknown backend route: ${options.provider}`)
-    const agent = this.ctx.agents.get(options.sessionId)
-    if (agent === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
-    const sessionId = String(options.sessionId)
+    const resolved = this.resolveSession(String(options.sessionId))
+    if (resolved === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
+    const { agent, sessionId } = resolved
     const decision = decideBackend(this.store, sessionId, requested, hasCommittedTurn(agent))
     if (decision.reset) await this.store.remove(sessionId)
     const backend = decision.backend ?? requested
@@ -241,8 +340,8 @@ export class BackendAdapter extends LlmAdapter {
     if (thinking !== undefined) await provider.setThinking(thinking)
     const plan = this.planModeOf(agent)
     await provider.setPlanMode(plan)
-    if (this.store.get(String(options.sessionId))?.planMode !== plan) {
-      await this.store.update(String(options.sessionId), { planMode: plan })
+    if (this.store.get(sessionId)?.planMode !== plan) {
+      await this.store.update(sessionId, { planMode: plan })
     }
     const translator = new BackendStreamTranslator()
     for await (const event of provider.prompt({ text: promptText, images: prompt.images, signal })) {

@@ -378,6 +378,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           ...(record.createdAt === '' ? {} : { createdAt: record.createdAt }),
         })),
         debugLogTail: readDebugLogTail(),
+        extra: { agentRegistry: adapter.diagnoseAgents() },
       })
     },
   })
