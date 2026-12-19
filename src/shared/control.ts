@@ -73,7 +73,53 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig' | 'ompProviders'
+
+
+/** OMP provider 目录里单个模型（models.yml）。 */
+export interface ControlOmpProviderModel {
+  id: string
+  name?: string
+  contextWindow?: number
+  maxTokens?: number
+  reasoning?: boolean
+}
+
+/** OMP models.yml 的 provider 投影（apiKey 只报是否已设置）。 */
+export interface ControlOmpProviderInfo {
+  id: string
+  baseUrl?: string
+  api?: string
+  auth?: string
+  hasApiKey: boolean
+  models: ControlOmpProviderModel[]
+}
+
+export interface ControlOmpProvidersArgs {
+  op: 'list' | 'setField' | 'addModel' | 'removeModel' | 'upstream'
+  providerId?: string
+  field?: 'baseUrl' | 'api' | 'apiKey'
+  value?: string
+  model?: { id?: string; name?: string; contextWindow?: number; maxTokens?: number }
+  modelId?: string
+}
+
+/** 某 provider 上游 `/models` 拉取结果。 */
+export interface ControlOmpUpstreamProvider {
+  id: string
+  ok: boolean
+  /** 上游返回的模型 id 列表（按字典序）。 */
+  models: string[]
+  error?: string
+}
+
+export interface ControlOmpProvidersResult {
+  op: string
+  providers?: ControlOmpProviderInfo[]
+  providerId?: string
+  /** op=upstream 时的各 provider 上游模型清单。 */
+  upstream?: ControlOmpUpstreamProvider[]
+}
 
 /** OMP 配置条目（`omp config list --json` 的脱敏投影）。 */
 export interface ControlOmpConfigEntry {
@@ -138,6 +184,7 @@ export interface ControlRequest {
     delete?: ControlDeleteRequest
     prebind?: ControlPrebindArgs
     ompConfig?: ControlOmpConfigArgs
+    ompProviders?: ControlOmpProvidersArgs
   }
 }
 
@@ -157,6 +204,7 @@ export type ControlResponseData =
   | ControlPrebindResult
   | ControlDiagnosticsResult
   | ControlOmpConfigResult
+  | ControlOmpProvidersResult
 
 export interface ControlResponse {
   id: string

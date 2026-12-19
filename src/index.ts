@@ -13,6 +13,7 @@ import type { BackendId } from './shared/routes.js'
 import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
 import { ControlService } from './host/control.js'
 import { OmpConfigService } from './host/omp-config.js'
+import { OmpModelsService } from './host/omp-models.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
@@ -327,11 +328,13 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     },
   })
   const ompConfig = new OmpConfigService({ command: () => current().omp.command })
+  const ompProviders = new OmpModelsService()
   const control = new ControlService({
     ctx,
     store,
     catalog,
     ompConfig,
+    ompProviders,
     ompModels: async () => (await registry.listModels('omp')).map(model => ({
       id: model.id,
       name: model.name,

@@ -11,10 +11,12 @@ import {
   type ControlOmpConfigArgs,
   type ControlOmpConfigResult,
   type ControlOmpModelInfo,
+  type ControlOmpProvidersArgs,
   type ControlStatus,
   type ControlUpdateResult,
 } from '../shared/control.js'
 import type { OmpConfigService } from './omp-config.js'
+import type { OmpModelsService } from './omp-models.js'
 import { BACKEND_LABELS, type BackendId } from '../shared/routes.js'
 import type { BackendSessionStore } from './backend/registry.js'
 import type { BackendSessionCatalog } from './session-catalog.js'
@@ -47,6 +49,8 @@ export interface ControlServiceOptions {
   ompConfig: OmpConfigService
   /** OMP 可用模型清单（供模型/角色配置 UI 用；缺省为空）。 */
   ompModels?: () => Promise<ControlOmpModelInfo[]>
+  /** OMP models.yml provider 目录读写。 */
+  ompProviders: OmpModelsService
 }
 
 /** 只接受 DSH 自身页面来源，挡住其他站点的跨站调用。 */
@@ -157,6 +161,11 @@ export class ControlService {
           return { id: request.id, ok: true, data: { op: 'models', models } satisfies ControlOmpConfigResult }
         }
         return { id: request.id, ok: true, data: await this.options.ompConfig.handle(args) }
+      }
+      case 'ompProviders': {
+        const args: ControlOmpProvidersArgs | undefined = request.args?.ompProviders
+        if (args === undefined) throw new Error('ompProviders 需要 ompProviders 参数')
+        return { id: request.id, ok: true, data: await this.options.ompProviders.handle(args) }
       }
       case 'sessions': {
         const backend = request.args?.backend as BackendId | undefined

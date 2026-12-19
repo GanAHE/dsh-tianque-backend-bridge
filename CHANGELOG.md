@@ -4,6 +4,20 @@
 
 ## Unreleased
 
+### 优化：OMP 控制台「模型」分区排版 + 上游模型发现
+
+- 模型列表改为 provider 分组卡片（响应式双列，滚动区限高 320），每组独立全选/取消，
+  支持按 id/显示名搜索；保存按钮按 `enabledModels` 是否变更禁用，并显示「有未保存的修改」。
+- 四个分区 Tab 改为分段控件（选中态用 OMP 强调色），与页面主 Tab 视觉一致。
+- 新增「上游模型发现」：host 侧 `ompProviders { op: 'upstream' }` 并发请求各 provider
+  的 `{baseUrl}/models`（用 models.yml 的 apiKey，密钥只留主机侧；8s 超时；兼容
+  `{data:[...]}` / `{models:[...]}` / 纯数组），返回每个 provider 的 ok/models/error；
+  面板按 provider 展示上游数量、未收录模型，可单个「添加」进 models.yml 并自动勾选
+  （点「保存模型」后启用）。实测：本地网关 3 个成功；另两个 provider 分别网络不通与拒连，
+  第三个被上游限流（429），均如实显示错误。
+- 新增 `test/omp-providers.test.mjs` 2 条：响应解析与本地 HTTP 桩（Bearer key 校验、
+  失败 provider 错误、密钥不回显、未知 provider 拒绝）。
+
 ### 新增：OMP 配置读写控制通道（供 OMP 控制台 UI 使用）
 
 - 控制端点新增 `ompConfig` action：`list`（`omp config list --json`，短缓存 15s，
@@ -16,6 +30,20 @@
   `["a","b"]` 变 `[a,b]`；仅 `.cmd` shim ENOENT 时回落 `shell: true`。
 - 新增 `test/omp-config.test.mjs` 6 条：列表解析+脱敏+缓存/force、set 序列化与键校验、
   敏感键不回显、reset、值序列化、失败错误可读。
+
+### 新增：OMP Provider 模型目录编辑（models.yml）与模型预设
+
+- 控制端点新增 `ompProviders` action（list / setField / addModel / removeModel），
+  新增 `src/host/omp-models.ts`（`OmpModelsService`）读写 `~/.omp/agent/models.yml`：
+  provider 列表（baseUrl/api/auth/模型数）+ 脱敏 `hasApiKey`、修改 baseUrl/api/apiKey、
+  增删模型；yaml Document 按路径改字段、写前备份 `models.yml.bak-ui-<时间戳>`、原子 rename。
+- OMP 控制台「模型」分区新增「Provider 与模型目录」折叠面板：每个 provider 可改
+  baseUrl、设置 apiKey（密码框，留空不变）、删除模型、添加模型（id + 可选显示名）。
+- OMP 控制台「角色」分区新增「模型预设（modelPresets）」区块：应用 / 删除已有预设，
+  或把当前角色保存为新预设（名称校验 `^[a-zA-Z][\w-]*$`）。
+- 新增 `test/omp-providers.test.mjs` 4 条：列表与 apiKey 脱敏、setField 写回与备份、
+  增删模型、未知 provider/字段/重复或缺失模型拒绝；真实 models.yml 实测 4 个 provider
+  正确解析、输出不含 apiKey。
 
 ### 新增：运行中插话（steer）转发到 OMP
 

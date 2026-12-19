@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, use
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
-import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlOmpProviderInfo, ControlOmpProvidersArgs, ControlOmpProvidersResult, ControlOmpUpstreamProvider, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
 
 declare const __PLUGIN_VERSION__: string
 
@@ -1521,6 +1521,56 @@ function ConfigJsonField({ value, onCommit }: {
   )
 }
 
+/** Provider apiKey 输入（只写不读：留空表示不变）。 */
+function ProviderApiKeyField({ hasApiKey, onCommit }: {
+  hasApiKey: boolean
+  onCommit: (value: string) => Promise<boolean> | boolean | void
+}) {
+  const [draft, setDraft] = useState('')
+  const save = async (): Promise<void> => {
+    const value = draft.trim()
+    if (value === '') return
+    const result = await onCommit(value)
+    if (result !== false) setDraft('')
+  }
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+      <input
+        type="password"
+        style={{ ...inputStyle, maxWidth: 240 }}
+        value={draft}
+        onChange={event => setDraft(event.target.value)}
+        placeholder={hasApiKey ? '已设置（留空不变）' : '未设置'}
+      />
+      <button type="button" className="tq-act" disabled={draft.trim() === ''} onClick={() => { void save() }}>设置</button>
+    </div>
+  )
+}
+
+/** 给 provider 添加模型：模型 id + 可选显示名。 */
+function AddProviderModelRow({ onAdd }: {
+  onAdd: (id: string, name: string) => Promise<boolean> | boolean | void
+}) {
+  const [id, setId] = useState('')
+  const [name, setName] = useState('')
+  const add = async (): Promise<void> => {
+    const modelId = id.trim()
+    if (modelId === '') return
+    const result = await onAdd(modelId, name.trim())
+    if (result !== false) {
+      setId('')
+      setName('')
+    }
+  }
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 2 }}>
+      <input style={{ ...inputStyle, maxWidth: 170 }} value={id} placeholder="模型 id" onChange={event => setId(event.target.value)} />
+      <input style={{ ...inputStyle, maxWidth: 170 }} value={name} placeholder="显示名（可选）" onChange={event => setName(event.target.value)} />
+      <button type="button" className="tq-act" disabled={id.trim() === ''} onClick={() => { void add() }}>添加模型</button>
+    </div>
+  )
+}
+
 /** OMP 控制台：模型列表 / 角色 / 能力（computer use 等）/ 高级（全部配置键）。 */
 function OmpConsole({ control }: { control: ControlPanel }) {
   const [entries, setEntries] = useState<Record<string, ControlOmpConfigEntry>>()
@@ -1532,6 +1582,11 @@ function OmpConsole({ control }: { control: ControlPanel }) {
   const [section, setSection] = useState<OmpConsoleSection>('models')
   const [enabledDraft, setEnabledDraft] = useState<string[]>([])
   const [roleDraft, setRoleDraft] = useState<Record<string, string>>({})
+  const [providers, setProviders] = useState<ControlOmpProviderInfo[]>()
+  const [presetName, setPresetName] = useState('')
+  const [modelQuery, setModelQuery] = useState('')
+  const [upstream, setUpstream] = useState<Record<string, ControlOmpUpstreamProvider>>()
+  const [upstreamBusy, setUpstreamBusy] = useState(false)
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState(false)
 
@@ -1539,13 +1594,15 @@ function OmpConsole({ control }: { control: ControlPanel }) {
     setLoading(true)
     setError('')
     try {
-      const [config, modelResult] = await Promise.all([
+      const [config, modelResult, providerResult] = await Promise.all([
         control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'list' } }, 30_000),
         control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'models' } }, 30_000).catch(() => undefined),
+        control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: { op: 'list' } }, 30_000).catch(() => undefined),
       ])
       const nextEntries = config.entries ?? {}
       setEntries(nextEntries)
       setModels(modelResult?.models ?? [])
+      setProviders(providerResult?.providers ?? [])
       setEnabledDraft(Array.isArray(nextEntries.enabledModels?.value) ? [...(nextEntries.enabledModels.value as string[])] : [])
       const roles = nextEntries.modelRoles?.value
       setRoleDraft(roles !== null && typeof roles === 'object' ? { ...(roles as Record<string, string>) } : {})
@@ -1590,6 +1647,89 @@ function OmpConsole({ control }: { control: ControlPanel }) {
       if (value !== '') next[role] = value
     }
     await apply('modelRoles', next)
+  }
+
+  const providerCall = useCallback(async (args: ControlOmpProvidersArgs): Promise<boolean> => {
+    if (busy) return false
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: args }, 30_000)
+      const refreshed = await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: { op: 'list' } }, 30_000)
+      setProviders(refreshed.providers ?? [])
+      setNotice('已保存 models.yml')
+      return true
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }, [busy, control])
+
+  const fetchUpstream = useCallback(async (): Promise<void> => {
+    if (upstreamBusy) return
+    setUpstreamBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const result = await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: { op: 'upstream' } }, 60_000)
+      const map: Record<string, ControlOmpUpstreamProvider> = {}
+      for (const item of result.upstream ?? []) map[item.id] = item
+      setUpstream(map)
+      setNotice('已拉取上游模型列表')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setUpstreamBusy(false)
+    }
+  }, [control, upstreamBusy])
+
+  const addUpstreamModel = useCallback(async (providerId: string, modelId: string): Promise<void> => {
+    const ok = await providerCall({ op: 'addModel', providerId, model: { id: modelId } })
+    if (!ok) return
+    const selector = `${providerId}/${modelId}`
+    setModels(previous => previous.some(model => model.id === selector) ? previous : [...previous, { id: selector, name: modelId, provider: providerId }])
+    setEnabledDraft(previous => previous.includes(selector) ? previous : [...previous, selector])
+    setNotice(`已把 ${selector} 加入 models.yml 并勾选，点击「保存模型」后启用`)
+  }, [providerCall])
+
+  const presetValue = (): Record<string, unknown> => {
+    const raw = entries?.modelPresets?.value
+    return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {}
+  }
+
+  const savePreset = async (): Promise<void> => {
+    const name = presetName.trim()
+    if (!/^[a-zA-Z][\w-]*$/.test(name)) {
+      setError('预设名需以字母开头，仅含字母、数字、- 或 _')
+      return
+    }
+    const modelRoles: Record<string, string> = {}
+    for (const role of Object.keys(roleDraft)) {
+      const value = roleDraft[role]?.trim() ?? ''
+      if (value !== '') modelRoles[role] = value
+    }
+    if (Object.keys(modelRoles).length === 0) {
+      setError('当前没有可保存的角色配置')
+      return
+    }
+    const ok = await apply('modelPresets', { ...presetValue(), [name]: { modelRoles } })
+    if (ok) setPresetName('')
+  }
+
+  const applyPreset = async (name: string, preset: { modelRoles?: Record<string, string> }): Promise<void> => {
+    const roles = preset?.modelRoles
+    if (roles === null || typeof roles !== 'object') return
+    setRoleDraft({ ...roles })
+    await apply('modelRoles', { ...roles })
+  }
+
+  const deletePreset = async (name: string): Promise<void> => {
+    const next = presetValue()
+    delete next[name]
+    await apply('modelPresets', next)
   }
 
   const switchRow = (key: string, label: string, hint?: string): ReactNode => {
@@ -1641,45 +1781,215 @@ function OmpConsole({ control }: { control: ControlPanel }) {
     const knownIds = models.map(model => model.id)
     const candidateIds = [...knownIds]
     for (const id of enabledDraft) if (!candidateIds.includes(id)) candidateIds.push(id)
+    const nameOf = new Map(models.map(model => [model.id, model.name ?? '']))
+    const savedEnabled = Array.isArray(entries?.enabledModels?.value) ? (entries.enabledModels.value as string[]) : []
+    const modelsDirty = enabledDraft.length !== savedEnabled.length || enabledDraft.some(id => !savedEnabled.includes(id))
+    const needle = modelQuery.trim().toLowerCase()
     const byProvider = new Map<string, string[]>()
     for (const id of candidateIds) {
       const slash = id.indexOf('/')
       const provider = slash < 0 ? '其他' : id.slice(0, slash)
+      if (needle !== '' && !id.toLowerCase().includes(needle) && !(nameOf.get(id) ?? '').toLowerCase().includes(needle)) continue
       const list = byProvider.get(provider) ?? []
       list.push(id)
       byProvider.set(provider, list)
     }
-    const nameOf = new Map(models.map(model => [model.id, model.name ?? '']))
+    const toggleProvider = (ids: string[], next: boolean): void => {
+      setEnabledDraft(previous => next
+        ? [...new Set([...previous, ...ids])]
+        : previous.filter(id => !ids.includes(id)))
+    }
+    const shownCount = [...byProvider.values()].reduce((sum, ids) => sum + ids.length, 0)
+    const modelCardStyle: CSSProperties = {
+      display: 'grid',
+      gap: 3,
+      padding: '9px 11px',
+      borderRadius: 10,
+      border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.2))',
+      background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 3%, transparent)',
+      alignContent: 'start',
+    }
     body = (
       <>
-        <p style={cardHintStyle}>
-          勾选会出现在 OMP 模型列表里的模型（<code>enabledModels</code>），按 provider 分组。当前已启用 {enabledDraft.length} / {candidateIds.length} 个。
-        </p>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          <button type="button" className="tq-act" onClick={() => setEnabledDraft([...candidateIds])}>全选</button>
-          <button type="button" className="tq-act" onClick={() => setEnabledDraft([])}>清空</button>
-          <button type="button" className="tq-act" onClick={() => void load()}>刷新</button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, #666)' }}>
+            已启用 <b style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{enabledDraft.length}</b> / {candidateIds.length} 个模型
+          </span>
+          <span style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+            <button type="button" className="tq-act" onClick={() => setEnabledDraft([...candidateIds])}>全选</button>
+            <button type="button" className="tq-act" onClick={() => setEnabledDraft([])}>清空</button>
+            <button type="button" className="tq-act" onClick={() => void load()}>刷新</button>
+          </span>
         </div>
-        <div style={{ maxHeight: 300, overflow: 'auto', display: 'grid', gap: 8, paddingRight: 6 }}>
-          {[...byProvider.entries()].map(([provider, ids]) => (
-            <div key={provider} style={{ display: 'grid', gap: 2 }}>
-              <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>{provider}（{ids.length}）</span>
-              {ids.map(id => (
-                <label key={id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', padding: '1px 0' }}>
-                  <input type="checkbox" checked={enabledDraft.includes(id)} onChange={() => toggleModel(id)} />
-                  <span style={{ fontFamily: 'var(--dsw-font-mono, monospace)', overflowWrap: 'anywhere' }}>{id}</span>
-                  {nameOf.get(id) !== undefined && nameOf.get(id) !== '' && nameOf.get(id) !== id ? (
-                    <span style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11 }}>{nameOf.get(id)}</span>
-                  ) : null}
-                </label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            style={{ ...inputStyle, maxWidth: 260 }}
+            value={modelQuery}
+            onChange={event => setModelQuery(event.target.value)}
+            placeholder="搜索模型 id / 显示名"
+          />
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>显示 {byProvider.size} 个 provider · {shownCount} 个模型</span>
+        </div>
+        {byProvider.size === 0 ? (
+          <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+            {candidateIds.length === 0 ? '没有可列出的模型（OMP 模型清单为空）。' : '没有匹配的模型。'}
+          </span>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(255px, 1fr))', gap: 8, maxHeight: 320, overflow: 'auto', paddingRight: 4, alignContent: 'start' }}>
+            {[...byProvider.entries()].map(([provider, ids]) => {
+              const allOn = ids.every(id => enabledDraft.includes(id))
+              return (
+                <div key={provider} style={modelCardStyle}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, paddingBottom: 2 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dsw-alias-label-primary, #222)' }}>{provider}</span>
+                    <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary, #777)' }}>{ids.length}</span>
+                    <button
+                      type="button"
+                      className="tq-act"
+                      style={{ marginLeft: 'auto', fontSize: 11 }}
+                      onClick={() => toggleProvider(ids, !allOn)}
+                    >
+                      {allOn ? '取消' : '全选'}
+                    </button>
+                  </div>
+                  {ids.map(id => (
+                    <label key={id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7, fontSize: 12, cursor: 'pointer', padding: '2px 0', lineHeight: '16px' }}>
+                      <input
+                        type="checkbox"
+                        style={{ marginTop: 2, accentColor: '#A21CAF' }}
+                        checked={enabledDraft.includes(id)}
+                        onChange={() => toggleModel(id)}
+                      />
+                      <span style={{ display: 'grid', gap: 1, minWidth: 0 }}>
+                        <span style={{ fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 11.5, overflowWrap: 'anywhere' }}>{id}</span>
+                        {nameOf.get(id) !== undefined && nameOf.get(id) !== '' && nameOf.get(id) !== id ? (
+                          <span style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 10.5 }}>{nameOf.get(id)}</span>
+                        ) : null}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button type="button" style={primaryButtonStyle('#A21CAF')} disabled={busy || !modelsDirty} onClick={() => void saveModels()}>保存模型</button>
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+            {modelsDirty ? '有未保存的修改（enabledModels）' : '与当前配置一致'}
+          </span>
+        </div>
+        <details>
+          <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
+            上游模型发现（逐个 provider 请求 /models）
+          </summary>
+          <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="tq-act" disabled={upstreamBusy || providers === undefined} onClick={() => void fetchUpstream()}>
+                {upstreamBusy ? '拉取中…' : '拉取上游模型列表'}
+              </button>
+              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                使用 models.yml 的 baseUrl / apiKey 请求上游 /models（密钥只留在主机侧）
+              </span>
+            </div>
+            {upstream === undefined ? null : (
+              <div style={{ display: 'grid', gap: 8 }}>
+                {(providers ?? []).map(provider => {
+                  const result = upstream[provider.id]
+                  if (result === undefined) return null
+                  const inCatalog = new Set(provider.models.map(model => model.id))
+                  const missing = result.models.filter(id => !inCatalog.has(id))
+                  return (
+                    <div key={provider.id} style={{ border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.18))', borderRadius: 8, padding: '9px 11px', display: 'grid', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <b style={{ fontSize: 12 }}>{provider.id}</b>
+                        {result.ok ? (
+                          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                            上游 {result.models.length} 个 · 未收录 {missing.length} 个
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: 11, color: '#e5484d' }}>拉取失败：{result.error ?? '未知错误'}</span>
+                        )}
+                      </div>
+                      {result.ok && missing.length === 0 ? (
+                        <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>上游模型均已收录在 models.yml。</span>
+                      ) : null}
+                      {result.ok && missing.length > 0 ? (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {missing.map(id => (
+                            <span key={id} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 6px 2px 8px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.22))', fontSize: 11 }}>
+                              <code style={{ fontFamily: 'var(--dsw-font-mono, monospace)', overflowWrap: 'anywhere' }}>{id}</code>
+                              <button type="button" className="tq-act" disabled={busy} onClick={() => void addUpstreamModel(provider.id, id)}>添加</button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </details>
+        <details>
+          <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #555)' }}>
+            Provider 与模型目录（models.yml）{providers === undefined ? '' : ` · ${providers.length} 个 provider`}
+          </summary>
+          {providers === undefined ? (
+            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>未读到 models.yml。</span>
+          ) : (
+            <div style={{ display: 'grid', gap: 10, marginTop: 8 }}>
+              {providers.map(provider => (
+                <div key={provider.id} style={{ border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.18))', borderRadius: 8, padding: '10px 12px', display: 'grid', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <b style={{ fontSize: 12 }}>{provider.id}</b>
+                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                      {provider.api ?? ''}{provider.auth === undefined ? '' : ` · auth: ${provider.auth}`}
+                    </span>
+                    <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>{provider.models.length} 个模型</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #666)' }}>baseUrl</span>
+                    <ConfigTextField
+                      value={provider.baseUrl}
+                      placeholder="https://…"
+                      style={{ maxWidth: 300 }}
+                      onCommit={value => providerCall({ op: 'setField', providerId: provider.id, field: 'baseUrl', value: String(value) })}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, #666)' }}>apiKey</span>
+                    <ProviderApiKeyField
+                      hasApiKey={provider.hasApiKey}
+                      onCommit={value => providerCall({ op: 'setField', providerId: provider.id, field: 'apiKey', value })}
+                    />
+                  </div>
+                  <div style={{ display: 'grid', gap: 4 }}>
+                    {provider.models.map(model => (
+                      <div key={model.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                        <span style={{ fontFamily: 'var(--dsw-font-mono, monospace)' }}>{model.id}</span>
+                        {model.name === undefined || model.name === '' ? null : (
+                          <span style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11 }}>{model.name}</span>
+                        )}
+                        <button
+                          type="button"
+                          className="tq-act tq-act-del"
+                          disabled={busy}
+                          onClick={() => void providerCall({ op: 'removeModel', providerId: provider.id, modelId: model.id })}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    ))}
+                    <AddProviderModelRow
+                      onAdd={(modelId, name) => providerCall({ op: 'addModel', providerId: provider.id, model: { id: modelId, ...(name === '' ? {} : { name }) } })}
+                    />
+                  </div>
+                </div>
               ))}
             </div>
-          ))}
-          {byProvider.size === 0 ? <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>没有可列出的模型（OMP 模型清单为空）。</span> : null}
-        </div>
-        <div>
-          <button type="button" style={primaryButtonStyle('#A21CAF')} disabled={busy} onClick={() => void saveModels()}>保存模型</button>
-        </div>
+          )}
+        </details>
       </>
     )
   } else if (section === 'roles') {
@@ -1729,6 +2039,45 @@ function OmpConsole({ control }: { control: ControlPanel }) {
         <div>
           <button type="button" style={primaryButtonStyle('#A21CAF')} disabled={busy} onClick={() => void saveRoles()}>保存角色</button>
         </div>
+        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>模型预设（modelPresets）</div>
+        {(() => {
+          const rawPresets = entries?.modelPresets?.value
+          const presets: Array<[string, { modelRoles?: Record<string, string> }]> =
+            rawPresets !== null && typeof rawPresets === 'object' && !Array.isArray(rawPresets)
+              ? Object.entries(rawPresets as Record<string, { modelRoles?: Record<string, string> }>)
+              : []
+          return (
+            <>
+              {presets.length === 0 ? (
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>还没有保存的预设。</span>
+              ) : (
+                <div style={{ display: 'grid', gap: 6 }}>
+                  {presets.map(([name, preset]) => (
+                    <div key={name} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 12 }}>{name}</span>
+                      <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+                        {Object.keys(preset?.modelRoles ?? {}).length} 个角色
+                      </span>
+                      <span style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+                        <button type="button" className="tq-act" disabled={busy} onClick={() => void applyPreset(name, preset)}>应用</button>
+                        <button type="button" className="tq-act tq-act-del" disabled={busy} onClick={() => void deletePreset(name)}>删除</button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  style={{ ...inputStyle, maxWidth: 180 }}
+                  value={presetName}
+                  placeholder="新预设名称"
+                  onChange={event => setPresetName(event.target.value)}
+                />
+                <button type="button" className="tq-act" disabled={busy || presetName.trim() === ''} onClick={() => void savePreset()}>保存当前角色为预设</button>
+              </div>
+            </>
+          )
+        })()}
       </>
     )
   } else if (section === 'capability') {
@@ -1837,7 +2186,19 @@ function OmpConsole({ control }: { control: ControlPanel }) {
         </span>
       </div>
       <p style={cardHintStyle}>直接读写 OMP 自己的配置（模型列表、角色、computer use 等）；写入经 omp CLI 校验，保存后对新会话生效。</p>
-      <div role="tablist" aria-label="OMP 控制台分区" style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+      <div
+        role="tablist"
+        aria-label="OMP 控制台分区"
+        style={{
+          display: 'inline-flex',
+          gap: 2,
+          padding: 3,
+          borderRadius: 9,
+          border: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.25))',
+          background: 'color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 6%, transparent)',
+          alignSelf: 'start',
+        }}
+      >
         {([
           { key: 'models', label: '模型' },
           { key: 'roles', label: '角色' },
@@ -1850,8 +2211,16 @@ function OmpConsole({ control }: { control: ControlPanel }) {
             role="tab"
             aria-selected={section === item.key}
             onClick={() => setSection(item.key)}
-            className={section === item.key ? 'tq-act tq-act-active' : 'tq-act'}
-            style={{ fontSize: 12, fontWeight: section === item.key ? 600 : 400 }}
+            style={{
+              padding: '5px 14px',
+              border: 'none',
+              borderRadius: 6,
+              background: section === item.key ? 'color-mix(in srgb, #A21CAF 26%, transparent)' : 'transparent',
+              color: section === item.key ? '#E879F9' : 'var(--dsw-alias-label-secondary, #666)',
+              fontSize: 12,
+              fontWeight: section === item.key ? 600 : 400,
+              cursor: 'pointer',
+            }}
           >
             {item.label}
           </button>
