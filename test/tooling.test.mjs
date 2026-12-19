@@ -23,3 +23,20 @@ test('update commands are whitelist-built and reject injection', () => {
   assert.equal(isValidPackageName('@scope/pkg.name_1'), true)
   assert.equal(isValidPackageName('pkg && evil'), false)
 })
+
+import { parseOmpSelfUpdateCheck } from '../lib/types/host/tooling.js'
+
+test('parses omp update --check output (new version available)', () => {
+  const parsed = parseOmpSelfUpdateCheck('Current version: 19.8.2\nNew version available: 19.8.4\n')
+  assert.deepEqual(parsed, { current: '19.8.2', latest: '19.8.4' })
+})
+
+test('parses omp update --check output when already up to date', () => {
+  const parsed = parseOmpSelfUpdateCheck('Current version: 19.8.4\n')
+  assert.deepEqual(parsed, { current: '19.8.4' })
+})
+
+test('reports the first output line when check output carries no versions', () => {
+  const parsed = parseOmpSelfUpdateCheck('Error: Unknown command update\n')
+  assert.deepEqual(parsed, { error: 'Error: Unknown command update' })
+})

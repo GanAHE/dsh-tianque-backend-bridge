@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, use
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
-import type { ControlDiagnosticsResult, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
 
 declare const __PLUGIN_VERSION__: string
 
@@ -635,6 +635,9 @@ const UI_CSS = `
 .tq-group:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 10%, transparent)}
 .tq-act{background:none;border:none;padding:2px 6px;border-radius:6px;font-size:11.5px;color:#7C9AFF;cursor:pointer}
 .tq-act:hover{background:color-mix(in srgb, #4D6BFE 12%, transparent)}
+.tq-act-active{background:color-mix(in srgb, #D946EF 16%, transparent);color:#E879F9}
+.tq-act-active:hover{background:color-mix(in srgb, #D946EF 20%, transparent)}
+.tq-act:disabled{opacity:.5;cursor:default}
 .tq-act-del{color:#e57373}
 .tq-act-del:hover{background:color-mix(in srgb, #e5484d 12%, transparent)}
 `
@@ -874,6 +877,36 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
   const [loading, setLoading] = useState(false)
   const [output, setOutput] = useState('')
   const [error, setError] = useState('')
+  const isOmp = backend === 'omp'
+  /** OMP 更新选项（update.channel / update.auto）。 */
+  const [ompOptions, setOmpOptions] = useState<{ channel?: string; auto?: boolean }>()
+
+  const loadOmpOptions = useCallback(async () => {
+    if (!isOmp) return
+    try {
+      const result = await control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'list' } }, 20_000)
+      const channel = result.entries?.['update.channel']?.value
+      const auto = result.entries?.['update.auto']?.value
+      setOmpOptions({
+        ...(typeof channel === 'string' ? { channel } : {}),
+        ...(typeof auto === 'boolean' ? { auto } : {}),
+      })
+    } catch {
+      // 选项读取失败不阻塞版本信息。
+    }
+  }, [control, isOmp])
+
+  const saveOmpOption = useCallback(async (key: string, value: unknown) => {
+    setError('')
+    try {
+      await control.request('ompConfig', { ompConfig: { op: 'set', key, value } }, 20_000)
+      setOmpOptions(previous => key === 'update.channel'
+        ? { ...previous, channel: String(value) }
+        : { ...previous, auto: value === true })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    }
+  }, [control])
 
   const check = useCallback(async () => {
     setLoading(true)
@@ -889,6 +922,7 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
   }, [backend, control])
 
   useEffect(() => { void check() }, [check])
+  useEffect(() => { void loadOmpOptions() }, [loadOmpOptions])
   useEffect(() => { onVersion?.(info?.version) }, [info, onVersion])
 
   const update = useCallback(async () => {
@@ -915,7 +949,7 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
           <button type="button" style={buttonStyle} disabled={loading} onClick={() => void check()}>
             {loading ? '检查中…' : '检查更新'}
           </button>
-          {info?.packageName === undefined ? null : (
+          {info?.packageName === undefined && !isOmp ? null : (
             <button type="button" style={primaryButtonStyle()} disabled={loading} onClick={() => void update()}>
               {loading ? '更新中…' : '执行更新'}
             </button>
@@ -933,12 +967,37 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
             <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
           ) : null}
         </span>
-        {info?.packageName === undefined ? null : (
+        {info?.packageName !== undefined ? (
           <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', fontFamily: 'var(--dsw-font-mono, monospace)' }}>
             {info.manager ?? 'npm'} update -g {info.packageName}
           </span>
-        )}
+        ) : isOmp ? (
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', fontFamily: 'var(--dsw-font-mono, monospace)' }}>
+            omp update
+          </span>
+        ) : null}
       </div>
+      {isOmp ? (
+        <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 12 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            更新通道
+            <select
+              style={{ ...inputStyle, width: 'auto', padding: '4px 8px', fontSize: 12 }}
+              value={ompOptions?.channel ?? 'stable'}
+              onChange={event => void saveOmpOption('update.channel', event.target.value)}
+            >
+              <option value="stable">stable</option>
+              <option value="canary">canary</option>
+            </select>
+          </label>
+          <Switch
+            checked={ompOptions?.auto === true}
+            accent="#A21CAF"
+            label="启动时自动更新"
+            onToggle={(next: boolean) => void saveOmpOption('update.auto', next)}
+          />
+        </div>
+      ) : null}
       {info?.error === undefined ? null : (
         <div style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11, overflowWrap: 'anywhere' }}>{info.error}</div>
       )}
@@ -1350,6 +1409,461 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
   )
 }
 
+
+type OmpConsoleSection = 'models' | 'roles' | 'capability' | 'advanced'
+
+const OMP_ROLE_LABELS: Record<string, string> = {
+  default: '默认',
+  smol: '快速',
+  slow: '深度思考',
+  vision: '视觉',
+  plan: '规划',
+  commit: '提交信息',
+  tiny: '轻量',
+  memory: '记忆',
+  task: '子任务',
+  advisor: '顾问',
+  judge: '评审',
+  widget: '组件',
+}
+const OMP_ROLE_ORDER = ['default', 'smol', 'slow', 'vision', 'plan', 'commit', 'tiny', 'memory', 'task', 'advisor', 'judge', 'widget']
+const OMP_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']
+const OMP_APPROVAL_MODES = ['always-ask', 'always-ask-cached', 'write', 'yolo']
+
+function parseRoleValue(value: string): { model: string; effort: string } {
+  const trimmed = value.trim()
+  const colon = trimmed.lastIndexOf(':')
+  if (colon > trimmed.lastIndexOf('/')) return { model: trimmed.slice(0, colon), effort: trimmed.slice(colon + 1) }
+  return { model: trimmed, effort: '' }
+}
+
+function composeRoleValue(model: string, effort: string): string {
+  const trimmedModel = model.trim()
+  if (trimmedModel === '') return ''
+  const trimmedEffort = effort.trim()
+  return trimmedEffort === '' ? trimmedModel : `${trimmedModel}:${trimmedEffort}`
+}
+
+/** 文本/数字配置输入：失焦或回车提交，失败时回滚草稿。 */
+function ConfigTextField({ value, type = 'string', placeholder, onCommit, style }: {
+  value: unknown
+  type?: 'string' | 'number'
+  placeholder?: string
+  onCommit: (value: unknown) => Promise<boolean> | boolean | void
+  style?: CSSProperties
+}) {
+  const text = value === undefined ? '' : typeof value === 'string' ? value : String(value)
+  const [draft, setDraft] = useState(text)
+  useEffect(() => { setDraft(text) }, [text])
+  const commit = async (): Promise<void> => {
+    if (draft === text) return
+    let next: unknown = draft
+    if (type === 'number') {
+      const parsed = Number(draft)
+      if (draft.trim() === '' || Number.isNaN(parsed)) {
+        setDraft(text)
+        return
+      }
+      next = parsed
+    }
+    const result = await onCommit(next)
+    if (result === false) setDraft(text)
+  }
+  return (
+    <input
+      style={{ ...inputStyle, ...style }}
+      value={draft}
+      onChange={event => setDraft(event.target.value)}
+      onBlur={() => { void commit() }}
+      onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
+      placeholder={placeholder}
+    />
+  )
+}
+
+/** 数组/对象配置输入：JSON 文本 + 应用按钮。 */
+function ConfigJsonField({ value, onCommit }: {
+  value: unknown
+  onCommit: (value: unknown) => Promise<boolean> | boolean | void
+}) {
+  const text = JSON.stringify(value ?? null)
+  const [draft, setDraft] = useState(text)
+  const [localError, setLocalError] = useState('')
+  useEffect(() => {
+    setDraft(JSON.stringify(value ?? null))
+    setLocalError('')
+  }, [value])
+  const commit = async (): Promise<void> => {
+    if (draft === text) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(draft)
+    } catch (error) {
+      setLocalError(`JSON 解析失败：${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    setLocalError('')
+    const result = await onCommit(parsed)
+    if (result === false) setLocalError('保存失败')
+  }
+  return (
+    <div style={{ display: 'grid', gap: 4 }}>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'start' }}>
+        <textarea
+          style={{ ...inputStyle, fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 11, minHeight: 42, resize: 'vertical' }}
+          value={draft}
+          onChange={event => setDraft(event.target.value)}
+        />
+        <button type="button" className="tq-act" onClick={() => { void commit() }}>应用</button>
+      </div>
+      {localError === '' ? null : <span style={{ color: '#e5484d', fontSize: 11 }}>{localError}</span>}
+    </div>
+  )
+}
+
+/** OMP 控制台：模型列表 / 角色 / 能力（computer use 等）/ 高级（全部配置键）。 */
+function OmpConsole({ control }: { control: ControlPanel }) {
+  const [entries, setEntries] = useState<Record<string, ControlOmpConfigEntry>>()
+  const [models, setModels] = useState<ControlOmpModelInfo[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [section, setSection] = useState<OmpConsoleSection>('models')
+  const [enabledDraft, setEnabledDraft] = useState<string[]>([])
+  const [roleDraft, setRoleDraft] = useState<Record<string, string>>({})
+  const [query, setQuery] = useState('')
+  const [expanded, setExpanded] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const [config, modelResult] = await Promise.all([
+        control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'list' } }, 30_000),
+        control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'models' } }, 30_000).catch(() => undefined),
+      ])
+      const nextEntries = config.entries ?? {}
+      setEntries(nextEntries)
+      setModels(modelResult?.models ?? [])
+      setEnabledDraft(Array.isArray(nextEntries.enabledModels?.value) ? [...(nextEntries.enabledModels.value as string[])] : [])
+      const roles = nextEntries.modelRoles?.value
+      setRoleDraft(roles !== null && typeof roles === 'object' ? { ...(roles as Record<string, string>) } : {})
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setLoading(false)
+    }
+  }, [control])
+
+  useEffect(() => { void load() }, [load])
+
+  const apply = useCallback(async (key: string, value: unknown): Promise<boolean> => {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await control.request('ompConfig', { ompConfig: { op: 'set', key, value } }, 30_000)
+      setEntries(previous => previous === undefined ? previous : { ...previous, [key]: { ...previous[key], value } })
+      setNotice(`已保存 ${key}`)
+      return true
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }, [control])
+
+  const toggleModel = (id: string): void => {
+    setEnabledDraft(previous => previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id])
+  }
+
+  const saveModels = async (): Promise<void> => {
+    await apply('enabledModels', enabledDraft)
+  }
+
+  const saveRoles = async (): Promise<void> => {
+    const next: Record<string, string> = {}
+    for (const role of Object.keys(roleDraft)) {
+      const value = roleDraft[role]?.trim() ?? ''
+      if (value !== '') next[role] = value
+    }
+    await apply('modelRoles', next)
+  }
+
+  const switchRow = (key: string, label: string, hint?: string): ReactNode => {
+    const checked = entries?.[key]?.value === true
+    return (
+      <div key={key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div style={{ display: 'grid', gap: 2 }}>
+          <span style={{ fontSize: 12 }}>{label}</span>
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>{hint ?? key}</span>
+        </div>
+        <Switch checked={checked} accent="#A21CAF" label={checked ? '开' : '关'} onToggle={(next: boolean) => { void apply(key, next) }} />
+      </div>
+    )
+  }
+
+  const fieldRow = (key: string, label: string, type: 'string' | 'number' = 'string', placeholder?: string): ReactNode => (
+    <label key={key} style={{ ...labelStyle, maxWidth: 280 }}>
+      {label}
+      <ConfigTextField
+        value={entries?.[key]?.value}
+        type={type}
+        placeholder={placeholder}
+        onCommit={value => apply(key, value)}
+      />
+    </label>
+  )
+
+  const selectRow = (key: string, label: string, options: string[]): ReactNode => {
+    const raw = entries?.[key]?.value
+    const value = typeof raw === 'string' ? raw : ''
+    const list = value === '' || options.includes(value) ? options : [value, ...options]
+    return (
+      <label key={key} style={{ ...labelStyle, maxWidth: 280 }}>
+        {label}
+        <select
+          style={inputStyle}
+          value={value}
+          onChange={event => { void apply(key, event.target.value) }}
+        >
+          {value === '' ? <option value="">（未设置）</option> : null}
+          {list.map(option => <option key={option} value={option}>{option}</option>)}
+        </select>
+      </label>
+    )
+  }
+
+  let body: ReactNode
+  if (section === 'models') {
+    const knownIds = models.map(model => model.id)
+    const candidateIds = [...knownIds]
+    for (const id of enabledDraft) if (!candidateIds.includes(id)) candidateIds.push(id)
+    const byProvider = new Map<string, string[]>()
+    for (const id of candidateIds) {
+      const slash = id.indexOf('/')
+      const provider = slash < 0 ? '其他' : id.slice(0, slash)
+      const list = byProvider.get(provider) ?? []
+      list.push(id)
+      byProvider.set(provider, list)
+    }
+    const nameOf = new Map(models.map(model => [model.id, model.name ?? '']))
+    body = (
+      <>
+        <p style={cardHintStyle}>
+          勾选会出现在 OMP 模型列表里的模型（<code>enabledModels</code>），按 provider 分组。当前已启用 {enabledDraft.length} / {candidateIds.length} 个。
+        </p>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="tq-act" onClick={() => setEnabledDraft([...candidateIds])}>全选</button>
+          <button type="button" className="tq-act" onClick={() => setEnabledDraft([])}>清空</button>
+          <button type="button" className="tq-act" onClick={() => void load()}>刷新</button>
+        </div>
+        <div style={{ maxHeight: 300, overflow: 'auto', display: 'grid', gap: 8, paddingRight: 6 }}>
+          {[...byProvider.entries()].map(([provider, ids]) => (
+            <div key={provider} style={{ display: 'grid', gap: 2 }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>{provider}（{ids.length}）</span>
+              {ids.map(id => (
+                <label key={id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', padding: '1px 0' }}>
+                  <input type="checkbox" checked={enabledDraft.includes(id)} onChange={() => toggleModel(id)} />
+                  <span style={{ fontFamily: 'var(--dsw-font-mono, monospace)', overflowWrap: 'anywhere' }}>{id}</span>
+                  {nameOf.get(id) !== undefined && nameOf.get(id) !== '' && nameOf.get(id) !== id ? (
+                    <span style={{ color: 'var(--dsw-alias-label-tertiary, #777)', fontSize: 11 }}>{nameOf.get(id)}</span>
+                  ) : null}
+                </label>
+              ))}
+            </div>
+          ))}
+          {byProvider.size === 0 ? <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>没有可列出的模型（OMP 模型清单为空）。</span> : null}
+        </div>
+        <div>
+          <button type="button" style={primaryButtonStyle('#A21CAF')} disabled={busy} onClick={() => void saveModels()}>保存模型</button>
+        </div>
+      </>
+    )
+  } else if (section === 'roles') {
+    const keys = [...OMP_ROLE_ORDER.filter(key => key in roleDraft), ...Object.keys(roleDraft).filter(key => !OMP_ROLE_ORDER.includes(key))]
+    const options = models.map(model => model.id)
+    body = (
+      <>
+        <p style={cardHintStyle}>
+          各角色使用的模型（<code>modelRoles</code>），格式为 <code>provider/model</code> 或 <code>provider/model:effort</code>。
+        </p>
+        {keys.length === 0 ? (
+          <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>未配置任何角色。</span>
+        ) : (
+          <div style={{ display: 'grid', gap: 8 }}>
+            {keys.map(role => {
+              const raw = roleDraft[role] ?? ''
+              const parsed = parseRoleValue(raw)
+              const effort = parsed.effort
+              return (
+                <div key={role} style={{ display: 'grid', gridTemplateColumns: '120px 1fr 88px', gap: 8, alignItems: 'center' }}>
+                  <span style={{ fontSize: 12 }}>
+                    {OMP_ROLE_LABELS[role] ?? role} <code style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary, #777)' }}>{role}</code>
+                  </span>
+                  <select
+                    style={inputStyle}
+                    value={parsed.model}
+                    onChange={event => setRoleDraft(previous => ({ ...previous, [role]: composeRoleValue(event.target.value, effort) }))}
+                  >
+                    <option value="">（未设置）</option>
+                    {(parsed.model !== '' && !options.includes(parsed.model) ? [parsed.model, ...options] : options).map(id => <option key={id} value={id}>{id}</option>)}
+                  </select>
+                  <input
+                    style={inputStyle}
+                    value={effort}
+                    list={`omp-efforts-${role}`}
+                    placeholder="档位"
+                    onChange={event => setRoleDraft(previous => ({ ...previous, [role]: composeRoleValue(parsed.model, event.target.value) }))}
+                  />
+                  <datalist id={`omp-efforts-${role}`}>
+                    {OMP_EFFORTS.map(level => <option key={level} value={level} />)}
+                  </datalist>
+                </div>
+              )
+            })}
+          </div>
+        )}
+        <div>
+          <button type="button" style={primaryButtonStyle('#A21CAF')} disabled={busy} onClick={() => void saveRoles()}>保存角色</button>
+        </div>
+      </>
+    )
+  } else if (section === 'capability') {
+    body = (
+      <>
+        <p style={cardHintStyle}>常用开关直接写 OMP 配置；保存后对新开 / 恢复的 OMP 会话生效。</p>
+        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>Computer Use</div>
+        <div style={{ display: 'grid', gap: 8 }}>
+          {switchRow('computer.enabled', '启用 computer use', 'computer.enabled · 截图、键鼠输入、无障碍脚本前奏')}
+          {fieldRow('computer.display', '显示器（active / all / 显示器 id）', 'string', 'active')}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            {fieldRow('computer.maxWidth', '截图最大宽度', 'number')}
+            {fieldRow('computer.maxHeight', '截图最大高度', 'number')}
+          </div>
+          {switchRow('computer.agentCursor', '显示智能体光标', 'computer.agentCursor')}
+          {fieldRow('computer.takeover', '窗口输入接管策略', 'string', 'fallback')}
+        </div>
+        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>浏览器与联网</div>
+        <div style={{ display: 'grid', gap: 8 }}>
+          {switchRow('browser.enabled', '启用浏览器 eval 前奏', 'browser.enabled')}
+          {switchRow('browser.headless', '无头运行浏览器', 'browser.headless')}
+          {switchRow('web_search.enabled', '启用 web_search 工具', 'web_search.enabled')}
+        </div>
+        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>审批与上下文</div>
+        <div style={{ display: 'grid', gap: 8 }}>
+          {selectRow('tools.approvalMode', '默认工具审批模式', OMP_APPROVAL_MODES)}
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>桥接运行时会话的审批以 DSH 会话权限预设为准（OMP 侧始终询问，由桥接代为判定）；此项用于独立运行 OMP。</span>
+          {switchRow('compaction.enabled', '自动压缩上下文', 'compaction.enabled')}
+          {fieldRow('compaction.thresholdPercent', '压缩阈值（%）', 'number')}
+          {selectRow('defaultThinkingLevel', '默认思考档位', OMP_EFFORTS)}
+        </div>
+        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #666)' }}>技能</div>
+        <div style={{ display: 'grid', gap: 8 }}>
+          {switchRow('skills.enabled', '启用 OMP 技能发现', 'skills.enabled')}
+          {switchRow('skills.enableSkillCommands', '启用 OMP 技能斜杠命令', 'skills.enableSkillCommands')}
+          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>DSH 技能：在对话输入框键入 /技能名 显式引用（已转发到 OMP），模型也可通过 DSH skill 工具调用（需在「通用 → DSH 工具」允许 skill）。</span>
+        </div>
+      </>
+    )
+  } else {
+    const allKeys = Object.keys(entries ?? {}).sort()
+    const needle = query.trim().toLowerCase()
+    const filtered = needle === ''
+      ? allKeys
+      : allKeys.filter(key => key.toLowerCase().includes(needle) || (entries?.[key]?.description ?? '').toLowerCase().includes(needle))
+    const visible = expanded ? filtered : filtered.slice(0, 60)
+    body = (
+      <>
+        <p style={cardHintStyle}>直接编辑 OMP 的全部配置键（共 {allKeys.length} 个）。修改经 omp 官方 CLI 校验后写入。</p>
+        <input
+          style={inputStyle}
+          value={query}
+          onChange={event => { setQuery(event.target.value); setExpanded(false) }}
+          placeholder="搜索配置键或说明，例如 computer / compaction / model"
+        />
+        <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>匹配 {filtered.length} 项</span>
+        <div style={{ display: 'grid', maxHeight: 400, overflow: 'auto', paddingRight: 6 }}>
+          {visible.map(key => {
+            const entry = entries?.[key]
+            const type = entry?.type ?? ''
+            let editor: ReactNode
+            if (entry === undefined || entry.redacted === true) {
+              editor = <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>敏感值（不回显）</span>
+            } else if (type === 'boolean') {
+              const checked = entry.value === true
+              editor = (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Switch checked={checked} accent="#A21CAF" label={checked ? 'true' : 'false'} onToggle={(next: boolean) => { void apply(key, next) }} />
+                </div>
+              )
+            } else if (type === 'number') {
+              editor = <ConfigTextField value={entry.value} type="number" onCommit={value => apply(key, value)} style={{ maxWidth: 200 }} />
+            } else if (type === 'string') {
+              editor = <ConfigTextField value={entry.value} onCommit={value => apply(key, value)} style={{ maxWidth: 360 }} />
+            } else {
+              editor = <ConfigJsonField value={entry.value} onCommit={value => apply(key, value)} />
+            }
+            return (
+              <div key={key} style={{ display: 'grid', gap: 4, padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.12))' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                  <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{key}</code>
+                  {type === '' ? null : <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary, #777)' }}>{type}</span>}
+                </div>
+                {entry?.description === undefined ? null : (
+                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)', lineHeight: '16px' }}>{entry.description}</span>
+                )}
+                {editor}
+              </div>
+            )
+          })}
+        </div>
+        {filtered.length > visible.length ? (
+          <button type="button" className="tq-act" onClick={() => setExpanded(true)}>显示全部（还有 {filtered.length - visible.length} 项）</button>
+        ) : null}
+      </>
+    )
+  }
+
+  return (
+    <section style={cardStyle}>
+      <div style={cardHeadStyle}>
+        <span style={accentBarStyle('#A21CAF')} />
+        <h3 style={cardTitleStyle}>OMP 控制台</h3>
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, flex: 'none' }}>
+          <button type="button" className="tq-act" disabled={loading} onClick={() => void load()}>{loading ? '加载中…' : '刷新'}</button>
+        </span>
+      </div>
+      <p style={cardHintStyle}>直接读写 OMP 自己的配置（模型列表、角色、computer use 等）；写入经 omp CLI 校验，保存后对新会话生效。</p>
+      <div role="tablist" aria-label="OMP 控制台分区" style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+        {([
+          { key: 'models', label: '模型' },
+          { key: 'roles', label: '角色' },
+          { key: 'capability', label: '能力' },
+          { key: 'advanced', label: '高级' },
+        ] as Array<{ key: OmpConsoleSection; label: string }>).map(item => (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={section === item.key}
+            onClick={() => setSection(item.key)}
+            className={section === item.key ? 'tq-act tq-act-active' : 'tq-act'}
+            style={{ fontSize: 12, fontWeight: section === item.key ? 600 : 400 }}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
+      {notice === '' ? null : <div style={{ color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 11 }}>{notice}</div>}
+      {entries === undefined && loading ? <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #777)' }}>加载 OMP 配置…</span> : body}
+    </section>
+  )
+}
+
 function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onVersion, onStats }: {
   backend: 'omp' | 'opencode'
   panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
@@ -1414,6 +1928,8 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
           </label>
         </div>
       </section>
+
+      {isOmp ? <OmpConsole control={control} /> : null}
 
       <UpdateCard backend={backend} control={control} onVersion={onVersion} />
 

@@ -12,6 +12,7 @@ import { bridgeNotice } from './host/backend/notice.js'
 import type { BackendId } from './shared/routes.js'
 import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
 import { ControlService } from './host/control.js'
+import { OmpConfigService } from './host/omp-config.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
@@ -325,10 +326,19 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       return sessions.get(id) !== undefined
     },
   })
+  const ompConfig = new OmpConfigService({ command: () => current().omp.command })
   const control = new ControlService({
     ctx,
     store,
     catalog,
+    ompConfig,
+    ompModels: async () => (await registry.listModels('omp')).map(model => ({
+      id: model.id,
+      name: model.name,
+      provider: model.provider,
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+      ...(model.reasoning === undefined ? {} : { efforts: model.reasoning.efforts.map(effort => effort.id) }),
+    })),
     backends: () => [
       {
         id: 'omp',

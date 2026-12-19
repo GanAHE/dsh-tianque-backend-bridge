@@ -73,7 +73,44 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig'
+
+/** OMP 配置条目（`omp config list --json` 的脱敏投影）。 */
+export interface ControlOmpConfigEntry {
+  value?: unknown
+  type?: string
+  description?: string
+  /** 敏感键（token/key/secret 等）的值不返回给客户端。 */
+  redacted?: boolean
+}
+
+/** OMP 可用模型（`get_available_models` 投影，供模型/角色配置 UI 用）。 */
+export interface ControlOmpModelInfo {
+  /** `provider/id` 形式的选择器。 */
+  id: string
+  name?: string
+  provider?: string
+  contextWindow?: number
+  /** 该模型已知的思考档位（无则为空）。 */
+  efforts?: string[]
+}
+
+export interface ControlOmpConfigArgs {
+  op: 'list' | 'set' | 'reset' | 'models'
+  key?: string
+  value?: unknown
+  /** list：绕过短缓存强制刷新。 */
+  force?: boolean
+}
+
+export interface ControlOmpConfigResult {
+  op: 'list' | 'set' | 'reset' | 'models'
+  entries?: Record<string, ControlOmpConfigEntry>
+  key?: string
+  value?: unknown
+  output?: string
+  models?: ControlOmpModelInfo[]
+}
 
 /** 诊断导出：可直接保存成文件的 JSON 文本。 */
 export interface ControlDiagnosticsResult {
@@ -100,6 +137,7 @@ export interface ControlRequest {
     backend?: string
     delete?: ControlDeleteRequest
     prebind?: ControlPrebindArgs
+    ompConfig?: ControlOmpConfigArgs
   }
 }
 
@@ -118,6 +156,7 @@ export type ControlResponseData =
   | ControlDeleteResult
   | ControlPrebindResult
   | ControlDiagnosticsResult
+  | ControlOmpConfigResult
 
 export interface ControlResponse {
   id: string

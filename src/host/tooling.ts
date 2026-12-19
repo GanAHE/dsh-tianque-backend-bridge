@@ -171,3 +171,44 @@ export async function runUpdate(manager: 'npm' | 'bun', packageName: string): Pr
   const result = await run(command[0]!, command.slice(1), 300_000)
   return { ok: result.ok, output: result.output.slice(-4000) }
 }
+
+/**
+ * 解析 `omp update --check` 输出。
+ *
+ * 新版本时输出两行：`Current version: 19.8.2` / `New version available: 19.8.4`；
+ * 已是最新时只有 `Current version` 行（或没有任何版本行→按错误处理）。
+ */
+export function parseOmpSelfUpdateCheck(output: string): { current?: string; latest?: string; error?: string } {
+  const current = /^Current version:\s*(\S+)/mi.exec(output)?.[1]
+  const latest = /^New version available:\s*(\S+)/mi.exec(output)?.[1]
+  if (current === undefined && latest === undefined) {
+    return { error: output.split(/\r?\n/).find(line => line.trim() !== '') || 'omp update --check 无输出' }
+  }
+  return {
+    ...(current === undefined ? {} : { current }),
+    ...(latest === undefined ? {} : { latest }),
+  }
+}
+
+/**
+ * OMP 自更新检查：走 `omp update --check`（OMP 官方通道，不依赖 npm/bun 包）。
+ *
+ * 旧版 OMP 没有 `update` 子命令时返回 error，由调用方回退到包管理器逻辑。
+ */
+export async function checkOmpSelfUpdate(command: string): Promise<{ current?: string; latest?: string; error?: string }> {
+  const result = await run(command, ['update', '--check'], 30_000)
+  const parsed = parseOmpSelfUpdateCheck(result.output)
+  if (!result.ok) {
+    return { error: parsed.error ?? result.output.split(/\r?\n/)[0] ?? 'omp update --check 失败' }
+  }
+  if (parsed.error !== undefined) return parsed
+  // 已是最新：没有 New version available 行 → latest 即 current。
+  if (parsed.current !== undefined && parsed.latest === undefined) return { current: parsed.current, latest: parsed.current }
+  return parsed
+}
+
+/** 执行 OMP 自更新（`omp update`）。超时保护复用 run；输出保留尾部。 */
+export async function runOmpSelfUpdate(command: string): Promise<ControlUpdateResult> {
+  const result = await run(command, ['update'], 300_000)
+  return { ok: result.ok, output: result.output.slice(-4000) }
+}

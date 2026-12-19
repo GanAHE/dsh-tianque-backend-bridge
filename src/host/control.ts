@@ -8,14 +8,18 @@ import {
   type ControlDiagnosticsResult,
   type ControlRequest,
   type ControlResponse,
+  type ControlOmpConfigArgs,
+  type ControlOmpConfigResult,
+  type ControlOmpModelInfo,
   type ControlStatus,
   type ControlUpdateResult,
 } from '../shared/control.js'
+import type { OmpConfigService } from './omp-config.js'
 import { BACKEND_LABELS, type BackendId } from '../shared/routes.js'
 import type { BackendSessionStore } from './backend/registry.js'
 import type { BackendSessionCatalog } from './session-catalog.js'
 import { applySessionTitle, importBackendHistory, type HistoryImportOptions } from './history.js'
-import { checkUpdate, probeVersion, runUpdate } from './tooling.js'
+import { checkOmpSelfUpdate, checkUpdate, compareVersions, probeVersion, runOmpSelfUpdate, runUpdate } from './tooling.js'
 
 export interface ControlBackendEntry {
   id: BackendId
@@ -39,6 +43,10 @@ export interface ControlServiceOptions {
   history?: HistoryImportOptions
   /** 导出诊断包（用户问题定位）。 */
   diagnostics: () => Promise<ControlDiagnosticsResult>
+  /** OMP 配置读写（列表 / 写入 / 重置）。 */
+  ompConfig: OmpConfigService
+  /** OMP 可用模型清单（供模型/角色配置 UI 用；缺省为空）。 */
+  ompModels?: () => Promise<ControlOmpModelInfo[]>
 }
 
 /** 只接受 DSH 自身页面来源，挡住其他站点的跨站调用。 */
@@ -141,6 +149,15 @@ export class ControlService {
         if (backend === undefined) throw new Error('update 需要 backend 参数')
         return { id: request.id, ok: true, data: await this.update(backend) }
       }
+      case 'ompConfig': {
+        const args: ControlOmpConfigArgs | undefined = request.args?.ompConfig
+        if (args === undefined) throw new Error('ompConfig 需要 ompConfig 参数')
+        if (args.op === 'models') {
+          const models = this.options.ompModels === undefined ? [] : await this.options.ompModels()
+          return { id: request.id, ok: true, data: { op: 'models', models } satisfies ControlOmpConfigResult }
+        }
+        return { id: request.id, ok: true, data: await this.options.ompConfig.handle(args) }
+      }
       case 'sessions': {
         const backend = request.args?.backend as BackendId | undefined
         if (backend === undefined) throw new Error('sessions 需要 backend 参数')
@@ -201,7 +218,23 @@ export class ControlService {
       if (!entry.enabled) continue
       if (only !== undefined && entry.id !== only) continue
       const info: ControlStatus['backends'][string] = {}
-      if (entry.updatePackage !== undefined && entry.updatePackage !== '') {
+      // OMP 自带更新通道（`omp update --check` / `omp update`），不依赖 npm/bun 包名；
+      // 旧版 OMP 没有 update 子命令时回退到原来的包管理器逻辑或只探版本。
+      let ompSelfChecked = false
+      if (entry.id === 'omp') {
+        const self = await checkOmpSelfUpdate(entry.command)
+        if (self.error === undefined) {
+          ompSelfChecked = true
+          if (self.current !== undefined) info.version = self.current
+          if (self.latest !== undefined) info.latest = self.latest
+          if (self.current !== undefined && self.latest !== undefined) {
+            info.updateAvailable = compareVersions(self.latest, self.current) > 0
+          }
+        }
+      }
+      if (ompSelfChecked) {
+        // 已由 OMP 自更新通道给出结果。
+      } else if (entry.updatePackage !== undefined && entry.updatePackage !== '') {
         const checked = await checkUpdate(entry.updateManager ?? 'npm', entry.command, entry.updatePackage)
         info.packageName = entry.updatePackage
         info.manager = entry.updateManager ?? 'npm'
@@ -226,6 +259,10 @@ export class ControlService {
     }
     const entry = this.options.backends().find(candidate => candidate.id === backend)
     if (entry === undefined) return { ok: false, output: `未知后端：${backend}` }
+    if (entry.id === 'omp') {
+      this.options.ctx.logger.info(`[tianque-backend-bridge] updating ${BACKEND_LABELS[entry.id]} via omp self-update`)
+      return await runOmpSelfUpdate(entry.command)
+    }
     const manager = entry.updateManager ?? 'npm'
     const pkg = entry.updatePackage
     if (pkg === undefined || pkg === '') return { ok: false, output: '未配置更新包名，无法执行更新。' }

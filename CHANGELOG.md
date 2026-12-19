@@ -4,6 +4,49 @@
 
 ## Unreleased
 
+### 新增：OMP 配置读写控制通道（供 OMP 控制台 UI 使用）
+
+- 控制端点新增 `ompConfig` action：`list`（`omp config list --json`，短缓存 15s，
+  `force` 可刷新）/ `set`（`omp config set <key> <value>`，非字符串值 JSON 序列化）/
+  `reset`（`omp config reset <key>`）。
+- 新增 `src/host/omp-config.ts`（`OmpConfigService`）：键名格式与存在性校验（来自
+  真实 schema 列表）、写入串行化、写后失效缓存；敏感键（token/secret/apiKey/password
+  等 16 个）读取时只标 `redacted` 不返回值，写后不回显。
+- 子进程默认 `shell: false` 直接传 argv：实测经 cmd.exe 转发会剥掉 JSON 双引号导致
+  `["a","b"]` 变 `[a,b]`；仅 `.cmd` shim ENOENT 时回落 `shell: true`。
+- 新增 `test/omp-config.test.mjs` 6 条：列表解析+脱敏+缓存/force、set 序列化与键校验、
+  敏感键不回显、reset、值序列化、失败错误可读。
+
+### 修复：OMP 更新卡片无效，改走 OMP 自更新通道
+
+- 现象：OMP 的「版本与更新」卡片只有当前版本、无最新版本且无更新按钮；填了包名也判错。
+- 根因：OMP 通过 `omp update` 自更新替换二进制（`~/.bun/bin/omp.exe` 19.8.2），
+  bun 全局清单仍停在 18.22.2、npm 最新 19.8.4；插件卡片的 `update.package` 默认空 →
+  只探版本不查更新；即便填 `@oh-my-pi/pi-coding-agent`，安装版本读 bun 清单也永远显示有更新。
+- 修复：`tooling.ts` 新增 `checkOmpSelfUpdate()`（`omp update --check`，解析
+  `Current version` / `New version available`，无后者视为最新）与 `runOmpSelfUpdate()`
+  （`omp update`）；`control.ts` 的 `status` / `update` 对 OMP 优先走自更新通道，
+  旧版 OMP 无 `update` 子命令时回退到原 npm/bun 包逻辑。
+- 客户端更新卡片：OMP 显示当前/最新版本与执行更新按钮（命令提示 `omp update`），
+  并加「更新通道（stable/canary）」与「启动时自动更新」开关（写 `update.channel`/`update.auto`）。
+- 实测：`checkOmpSelfUpdate('omp')` → 当前 19.8.2 / 最新 19.8.4；新增 3 条解析测试。
+
+### 新增：OMP 标签页「OMP 控制台」可视化配置 UI
+
+- OMP 标签页新增「OMP 控制台」卡片（位于 OMP 配置与版本卡片之间），四个分区：
+  - 模型：`enabledModels` 按 provider 分组勾选、全选/清空、刷新；模型清单来自新增的
+    `ompConfig { op: 'models' }`（复用 `registry.listModels('omp')`，不另起 `omp models` 慢进程）。
+  - 角色：`modelRoles` 角色列表（default/smol/slow/vision/plan/commit/tiny/memory/task/
+    advisor/judge/widget 及自定义项）——模型下拉 + 档位输入（datalist），组合为
+    `provider/model[:effort]` 保存。
+  - 能力：Computer Use（`computer.enabled/display/maxWidth/maxHeight/agentCursor/takeover`）、
+    浏览器与联网（`browser.enabled/headless`、`web_search.enabled`）、审批与上下文
+    （`tools.approvalMode`、`compaction.enabled/thresholdPercent`、`defaultThinkingLevel`）、
+    技能（`skills.enabled`、`skills.enableSkillCommands`）。
+  - 高级：搜索 713 个配置键（键名或说明）、按类型渲染编辑器（布尔开关 / 文本 / 数字 /
+    数组与对象 JSON textarea + 应用），默认展示 60 条可展开全部；脱敏键只显示占位。
+- 开关/下拉立即保存；文本与数字失焦或回车提交、失败回滚草稿；JSON 字段本地解析错误提示。
+
 ### 修复：`/技能名` 显式引用在 OMP/OpenCode 后端不生效
 
 - 现象：在 DSH 输入框里用 `/技能名` 显式调用技能，OMP/OpenCode 后端只收到字面文本，
