@@ -92,7 +92,8 @@ dsh --profile bridge-test --dump-config
 - OpenCode 模型上下文窗口：ACP 只给 id/name，宿主从 `~/.cache/opencode/models.json`（models.dev 缓存）与 `~/.config/opencode/opencode.json` 的 `provider.<id>.models.<id>.limit.context` 补齐，供 DSH 计算压缩预算；也可用 `opencode.contextWindows`（模型 id → 窗口）显式覆盖。三个来源都没有该模型时会退回「无窗口」，切换模型时的压缩会直接失败，需要补 opencode 侧 `limit.context`
 - OMP RPC-ui：模型、thinking、plan 命令、权限、文本/思考、usage/context
 - 会话后端 sidecar：首次回复后钉住后端，切换请求降级为一次性提示并继续使用已绑定后端；`sessions.json` 启动自愈
-- DSH 工具桥：ACP 后端走 `mcpServers`（按 agentCapabilities 校验），OMP 走会话级 `--extension`，启动清理遗留 extension 文件
+- DSH 工具桥：ACP 后端走 `mcpServers`（按 agentCapabilities 校验），OMP 走后端原生宿主工具通道（`set_host_tools`），工具集随步骤变化可热更新
+- DSH 用户/项目指令（AGENTS.md 一类）随首轮与变更时透传给后端，后端模型能看到用户自己写的规则
 - DSH skill catalog 注入；外部模型通过 DSH `skill` / `dsh_skill` 加载技能
 - CCGUI 旧会话恢复：接管 7 个 `cli-*` 会话并从 replayState 恢复后端会话（别名与设计标识归一化对齐）
 

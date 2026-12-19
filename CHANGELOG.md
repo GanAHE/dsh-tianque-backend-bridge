@@ -4,6 +4,36 @@
 
 ## Unreleased
 
+### 修复：OMP 侧的 DSH 工具改走后端原生宿主工具通道
+
+- 现象：DSH 工具在 OMP 里只能通过会话创建时写死的 MCP 扩展暴露，工具集在会话中途
+  变化（DSH 按步骤放行工具不同）不会更新；`host_tool_call` 帧一律被回成
+  「DSH host tools are not enabled」。
+- 根因：OMP 提供原生 `set_host_tools` 通道（`pi-coding-agent/src/modes/rpc/rpc-mode.ts`
+  的 `set_host_tools` 分支），桥接没有接通，而是走了自造的 MCP 扩展路径。
+- 修复：适配器把当前步骤的 DSH 工具以宿主工具声明下发给后端（`dsh_` 前缀，避免与
+  OMP 内置的 read/grep/glob/bash 重名——后端注册同名宿主工具会直接报错），后端发起
+  `host_tool_call` 时由宿主执行并用 `host_tool_result` 回传；`host_tool_cancel` 会中止
+  进行中的调用。工具集按指纹比对，只在变化时重新下发。
+- 移除：OMP 侧的 MCP 扩展生成（`DshToolBridge.ompExtension`）与 `--extension` 参数；
+  ACP 后端仍走 `mcpServers`，启动时的遗留 extension 文件清理保留。
+- 新增测试：`test/omp-host-tools.test.mjs`（声明下发、执行回传、异常回传、无执行器
+  兜底、取消中止）、`test/adapter-host-tools.test.mjs`（适配器下发与热更新）、
+  `test/tool-bridge-compat.test.mjs` 补 3 条（声明前缀、指纹、执行映射）。
+
+### 修复：DSH 用户与项目指令此前被桥接整条丢弃
+
+- 现象：用户在 DSH 里写的 AGENTS.md / 全局指令，后端模型完全看不到。
+- 根因：`dsh-agent-instructions` 把规则渲染成 `source.kind === 'agent-instructions'`
+  的 user 消息；而 `adapter.extractPrompt()` 只取 `source.kind === 'user'` 的最后一条
+  消息，这类消息被整条跳过。
+- 修复：新增 `instructionBlocksOf()` 单独挑出指令消息，内容变化时才补发一次
+  （后端有自己的会话历史，重复发送既浪费上下文又让模型误以为规则被反复强调）。
+- 顺带修掉一个真实故障：未提交会话的临时绑定被 `agent/pre-step` 钩子清掉后，
+  适配器仍会复用缓存里的 provider，既不重建会话也不写回绑定，随后
+  `store.update` 抛「no backend session binding for DSH session」把整轮打断。
+  现在绑定缺失时会回收旧 provider 并重建会话。
+
 ### 修复：OMP 的 plan 模式切换被当成提示词发给模型
 
 - 现象：会话进入 plan 模式时，后端模型会收到一条多余的 `/plan` 用户输入。

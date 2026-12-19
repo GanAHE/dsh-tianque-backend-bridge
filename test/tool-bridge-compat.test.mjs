@@ -144,3 +144,41 @@ test('when both ctx.get and ctx.tools fail, the bridge degrades instead of throw
   const result = await tool.executeTool('read', {}, new AbortController().signal)
   assert.equal(result.isError, true)
 })
+
+// ---- 宿主工具声明（OMP 原生 host tools 通道）----
+
+test('host tool declarations carry the dsh_ prefix and the original schema', () => {
+  const ctx = modernCtx()
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+
+  const definitions = tool.hostToolDefinitions()
+  assert.equal(definitions.length, 1)
+  assert.equal(definitions[0].name, 'dsh_read')
+  assert.match(definitions[0].description, /DSH native tool "read"/)
+  assert.deepEqual(definitions[0].parameters, schema.parameters)
+})
+
+test('the host tool signature changes with the tool set', () => {
+  const ctx = modernCtx()
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+  const first = tool.hostToolSignature()
+  tool.updateSchemas(agent, [schema], selection)
+  assert.equal(tool.hostToolSignature(), first, 'same tool set keeps the same signature')
+  tool.updateSchemas(agent, [], selection)
+  assert.notEqual(tool.hostToolSignature(), first, 'an emptied tool set changes the signature')
+})
+
+test('calling a host tool maps the prefixed name back to the DSH tool', async () => {
+  const executed = []
+  const ctx = modernCtx({ onExecute: input => { executed.push(input) } })
+  const tool = bridge(ctx)
+  tool.updateSchemas(agent, [schema], selection)
+
+  const result = await tool.callHostTool('dsh_read', { path: 'a' }, new AbortController().signal)
+  assert.equal(result.content[0].text, 'ok')
+  assert.equal(result.isError, undefined)
+  assert.equal(executed.length, 1)
+  assert.equal(executed[0].calls[0].name, 'read', 'the DSH tool name has no prefix')
+})

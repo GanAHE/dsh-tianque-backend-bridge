@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import type {
   BackendContextUsage,
   BackendEvent,
+  BackendHostTool,
+  BackendHostToolExecutor,
   BackendModel,
   BackendPermissionDecision,
   BackendPermissionRequest,
@@ -70,9 +72,11 @@ export class OmpBackendProvider implements BackendProvider {
   readonly id = 'omp' as const
   private client: OmpRpcClient | undefined
   private session: BackendSession | undefined
-  private toolExtension: string | undefined
   private readonly sessionPaths = new Map<string, string>()
   private modelCache: { at: number; models: BackendModel[] } | undefined
+  /** 宿主工具声明与执行器（由适配器在工具桥就绪后注入）。 */
+  private hostTools: readonly BackendHostTool[] = []
+  private hostToolExecutor: BackendHostToolExecutor | undefined
 
   constructor(private readonly options: OmpBackendProviderOptions) {}
 
@@ -80,8 +84,17 @@ export class OmpBackendProvider implements BackendProvider {
     this.options.resolvePermission = resolver
   }
 
-  setToolExtension(path: string | undefined): void {
-    this.toolExtension = path
+  /**
+   * 宿主工具（DSH 工具）通过 OMP 原生 `set_host_tools` 通道暴露。
+   *
+   * 声明与执行器一起给：声明随时可以刷新（工具集随步骤变化），执行器由适配器持有。
+   */
+  async setHostTools(tools: readonly BackendHostTool[], executor: BackendHostToolExecutor): Promise<void> {
+    this.hostTools = tools
+    this.hostToolExecutor = executor
+    // 执行器可能在建连之后才注入（工具桥就绪晚于会话建立），这里补一次。
+    this.client?.setHostToolExecutor(executor)
+    await this.client?.setHostTools(tools)
   }
 
   private args(ephemeral: boolean): string[] {
@@ -91,7 +104,6 @@ export class OmpBackendProvider implements BackendProvider {
       '--approval-mode',
       'always-ask',
       ...(ephemeral ? ['--no-session'] : []),
-      ...(ephemeral || this.toolExtension === undefined ? [] : ['--extension', this.toolExtension]),
       ...(this.options.overlayPath === undefined ? [] : ['--config', this.options.overlayPath]),
       ...(this.options.extraArgs ?? []),
     ]
@@ -111,8 +123,11 @@ export class OmpBackendProvider implements BackendProvider {
       startTimeoutMs: this.options.startTimeoutMs,
       spawn: this.options.spawn,
       onStderr: this.options.onStderr,
+      ...(this.hostToolExecutor === undefined ? {} : { hostToolExecutor: this.hostToolExecutor }),
     })
     await client.start()
+    // 临时会话（模型列表 / 辅助请求）不带宿主工具：辅助请求只做摘要，不该调工具。
+    if (!ephemeral && this.hostTools.length > 0) await client.setHostTools(this.hostTools).catch(() => undefined)
     return client
   }
 

@@ -5,6 +5,9 @@ import type {
   BackendContextUsage,
   BackendEvent,
   BackendEventFailure,
+  BackendHostTool,
+  BackendHostToolExecutor,
+  BackendHostToolResult,
   BackendModel,
   BackendPermissionRequest,
   BackendUsage,
@@ -20,6 +23,8 @@ export interface OmpRpcClientOptions {
   ephemeral?: boolean
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess
   onStderr?: (line: string) => void
+  /** 宿主工具执行器：OMP 通过 `host_tool_call` 帧请求执行时回调。 */
+  hostToolExecutor?: BackendHostToolExecutor
 }
 
 interface PendingRequest {
@@ -133,6 +138,10 @@ export class OmpRpcClient extends EventEmitter {
   private buffer = ''
   private closed = false
   private activePrompt: ((failure: BackendEventFailure) => void) | undefined
+  /** 进行中的宿主工具调用（OMP 用 host_tool_cancel 按 id 中止）。 */
+  private readonly hostToolCalls = new Map<string, AbortController>()
+  /** 宿主工具执行器：可在会话建立之后再注入（工具桥就绪时机晚于建连）。 */
+  private hostToolExecutor: BackendHostToolExecutor | undefined
   private nextId = 0
   private protocolVersion = 1
   private readonly readyPromise: Promise<void>
@@ -142,6 +151,7 @@ export class OmpRpcClient extends EventEmitter {
 
   constructor(private readonly options: OmpRpcClientOptions) {
     super()
+    this.hostToolExecutor = options.hostToolExecutor
     const spawner = options.spawn ?? spawn
     this.proc = spawner(options.command ?? 'omp', options.args ?? ['--mode', 'rpc-ui', ...(options.ephemeral === true ? ['--no-session'] : [])], {
       cwd: options.cwd,
@@ -240,7 +250,11 @@ export class OmpRpcClient extends EventEmitter {
     if (frame.type === 'extension_ui_request') {
       if (!isOmpApprovalFrame(frame)) void this.autoExtensionUi(frame)
     } else if (frame.type === 'host_tool_call') {
-      this.sendRaw({ type: 'host_tool_result', id: frame.id, isError: true, result: { content: [{ type: 'text', text: 'DSH host tools are not enabled' }] } })
+      void this.runHostTool(frame)
+    } else if (frame.type === 'host_tool_cancel') {
+      // OMP 中止一次宿主工具调用：按 targetId 找到对应的执行并 abort。
+      const targetId = typeof frame.targetId === 'string' ? frame.targetId : ''
+      this.hostToolCalls.get(targetId)?.abort()
     } else if (frame.type === 'host_uri_request') {
       this.sendRaw({ type: 'host_uri_result', id: frame.id, isError: true, error: 'DSH host URI schemes are not enabled' })
     }
@@ -279,6 +293,50 @@ export class OmpRpcClient extends EventEmitter {
     const method = frame.method
     if (method === 'select' || method === 'confirm' || method === 'input' || method === 'editor') {
       this.sendRaw({ type: 'extension_ui_response', id: frame.id, cancelled: true })
+    }
+  }
+
+  /**
+   * 执行 OMP 请求的宿主工具调用。
+   *
+   * OMP 的原生 host tools 通道：模型选中工具后 OMP 发 `host_tool_call`，
+   * 宿主执行完用 `host_tool_result` 回传；执行期间 OMP 可以发 `host_tool_cancel` 中止。
+   */
+  private async runHostTool(frame: Record<string, unknown>): Promise<void> {
+    const id = typeof frame.id === 'string' ? frame.id : ''
+    const name = typeof frame.toolName === 'string' ? frame.toolName : ''
+    if (id === '' || name === '') {
+      if (id !== '') {
+        this.sendRaw({ type: 'host_tool_result', id, isError: true, result: { content: [{ type: 'text', text: 'malformed host tool call' }] } })
+      }
+      return
+    }
+    const executor = this.hostToolExecutor
+    if (executor === undefined) {
+      this.sendRaw({ type: 'host_tool_result', id, isError: true, result: { content: [{ type: 'text', text: 'DSH host tools are not enabled' }] } })
+      return
+    }
+    const controller = new AbortController()
+    this.hostToolCalls.set(id, controller)
+    try {
+      const result = await executor(name, frame.arguments, controller.signal)
+      if (controller.signal.aborted) return
+      this.sendRaw({
+        type: 'host_tool_result',
+        id,
+        ...(result.isError === true ? { isError: true } : {}),
+        result: { content: result.content, details: {} },
+      })
+    } catch (error) {
+      if (controller.signal.aborted) return
+      this.sendRaw({
+        type: 'host_tool_result',
+        id,
+        isError: true,
+        result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }] },
+      })
+    } finally {
+      this.hostToolCalls.delete(id)
     }
   }
 
@@ -331,6 +389,27 @@ export class OmpRpcClient extends EventEmitter {
 
   async setThinking(level: string): Promise<void> {
     await this.request('set_thinking_level', { level })
+  }
+
+  /** 注入宿主工具执行器（工具桥在会话建立之后才就绪）。 */
+  setHostToolExecutor(executor: BackendHostToolExecutor | undefined): void {
+    this.hostToolExecutor = executor
+  }
+
+  /**
+   * 下发宿主工具声明（OMP 原生 `set_host_tools` 通道）。
+   *
+   * OMP 侧会把它注册成模型可见的工具并刷新工具表；重复调用即热更新，
+   * 因此工具集随步骤变化时可以直接再下发一次，不用重开会话。
+   */
+  async setHostTools(tools: readonly BackendHostTool[]): Promise<void> {
+    await this.request('set_host_tools', {
+      tools: tools.map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      })),
+    })
   }
 
   /**
@@ -452,6 +531,9 @@ export class OmpRpcClient extends EventEmitter {
     const active = this.activePrompt
     this.activePrompt = undefined
     active?.(bridgeTeardownFailure())
+    // 进行中的宿主工具调用也要中止，否则执行器会一直挂着直到超时。
+    for (const controller of this.hostToolCalls.values()) controller.abort()
+    this.hostToolCalls.clear()
     this.proc.stdin?.end()
     await Promise.race([this.exitPromise, new Promise<void>(resolve => { setTimeout(resolve, 3000).unref() })])
     if (this.proc.exitCode === null) this.proc.kill('SIGTERM')

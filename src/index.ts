@@ -307,7 +307,6 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
 
   const adapter = new BackendAdapter(ctx, registry, store, {
     tools: current().tools,
-    extensionDir: home('tianque-backend-bridge', 'omp-extensions'),
   })
   ctx.effect(() => {
     const dispose = ctx.llm.registerAdapter(routes, adapter)

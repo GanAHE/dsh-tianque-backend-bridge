@@ -122,6 +122,41 @@ export function skillInvocationsOf(messages: readonly RequestMessage[]): string[
   return texts
 }
 
+/**
+ * 收集 DSH 注入的用户/项目指令（`source.kind === 'agent-instructions'`）。
+ *
+ * dsh-agent-instructions 把 AGENTS.md 一类的规则文件、用户全局指令渲染成
+ * `role: 'user'`、`source: { kind: 'agent-instructions', form: 'instructions' }`
+ * 的消息插进会话历史（见 dsh-agent-instructions/src/index.ts 的 baseline/context 两条构造）。
+ *
+ * 桥接适配器只取 `source.kind === 'user'` 的最后一条消息，这条指令消息因此被整条丢弃：
+ * 后端（OMP）自己维护会话历史，永远看不到用户写的规则。必须显式补回去。
+ */
+export function instructionBlocksOf(messages: readonly RequestMessage[]): string[] {
+  const texts: string[] = []
+  for (const message of messages) {
+    if (message.role !== 'user') continue
+    if (!('source' in message) || message.source === undefined) continue
+    if ((message.source as { kind?: unknown }).kind !== 'agent-instructions') continue
+    const text = message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+      .join('\n')
+      .trim()
+    if (text !== '' && !texts.includes(text)) texts.push(text)
+  }
+  return texts
+}
+
+/**
+ * 指令正文可能很长（整份 AGENTS.md），且随文件编辑变化。
+ * 后端有自己的会话历史，重复发送同一份指令既浪费上下文又让模型误以为规则被反复强调，
+ * 因此按内容比对，只在变化时补发一次。
+ */
+export function instructionBlockOf(texts: readonly string[]): string | undefined {
+  if (texts.length === 0) return undefined
+  return texts.join('\n\n')
+}
+
 function debug(line: string): void {
   if (process.env.TIANQUE_BRIDGE_DEBUG !== '1') return
   try {
@@ -135,7 +170,7 @@ function debug(line: string): void {
 
 interface PermissionConfigurableProvider extends BackendProvider {
   setPermissionResolver(resolver: (request: import('./types.js').BackendPermissionRequest) => Promise<import('./types.js').BackendPermissionDecision>): void
-  setToolExtension?(path: string | undefined): void
+  setHostTools?(tools: readonly import('./types.js').BackendHostTool[], executor: import('./types.js').BackendHostToolExecutor): Promise<void>
 }
 
 export interface BackendAdapterOptions {
@@ -143,13 +178,16 @@ export interface BackendAdapterOptions {
     enabled: boolean
     allow: readonly string[]
   }
-  extensionDir?: string
 }
 
 export class BackendAdapter extends LlmAdapter {
   private readonly providers = new Map<string, BackendProvider>()
   private readonly bridges = new Map<string, DshToolBridge>()
   private readonly sentSkillContext = new Map<string, string>()
+  /** 已发给后端的 DSH 指令正文（内容变化时才重发）。 */
+  private readonly sentInstructions = new Map<string, string>()
+  /** 已下发给后端的宿主工具集指纹（变化时才重新下发）。 */
+  private readonly hostToolSignatures = new Map<string, string>()
   private readonly legacyNotice = new Map<string, string>()
   private readonly usageRejected = new Set<string>()
   /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
@@ -182,6 +220,8 @@ export class BackendAdapter extends LlmAdapter {
     ctx.on('agent/disposed', ({ agent }) => {
       const sessionId = String(agent.id)
       this.sentSkillContext.delete(sessionId)
+      this.sentInstructions.delete(sessionId)
+      this.hostToolSignatures.delete(sessionId)
       this.legacyNotice.delete(sessionId)
       this.usageRejected.delete(sessionId)
       this.contextUsed.delete(sessionId)
@@ -333,7 +373,6 @@ export class BackendAdapter extends LlmAdapter {
         ctx: this.ctx,
         sessionId,
         allow: settings.allow,
-        extensionDir: this.options.extensionDir,
         onDebug: line => debug(`tool bridge ${line}`),
       })
       this.bridges.set(sessionId, bridge)
@@ -492,6 +531,8 @@ export class BackendAdapter extends LlmAdapter {
       : options.model
     const thinking = decision.fallback ? decision.binding?.thinking : options.reasoningEffort
     const provider = await this.providerFor(sessionId, backend, agent, options, model, thinking, toolBridge)
+    // 工具集在本步发生变化时，热更新后端的宿主工具声明。
+    await this.applyHostTools(sessionId, provider, toolBridge)
     // 本轮的模型窗口：用来识别「聚合型 usage」，避免把累计值当成上下文占用。
     const modelContextWindow = await this.resolveModel(options.provider, model)
       .then(info => info.context?.contextWindow)
@@ -499,6 +540,13 @@ export class BackendAdapter extends LlmAdapter {
     const prompt = extractPrompt(options.messages)
     const skillContext = toolBridge?.hasTool('skill') === true ? skillCatalogOf(options.messages) : undefined
     const skillInvocations = skillInvocationsOf(options.messages)
+    // DSH 的用户/项目指令（AGENTS.md 一类）以 agent-instructions 消息存在，
+    // 不属于「最后一条 user 消息」，必须单独挑出来补发给后端。
+    const instructionKey = instructionBlockOf(instructionBlocksOf(options.messages)) ?? ''
+    const instructionBlock = instructionKey !== '' && this.sentInstructions.get(sessionId) !== instructionKey
+      ? instructionKey
+      : undefined
+    this.sentInstructions.set(sessionId, instructionKey)
     const notice = this.legacyNotice.get(sessionId)
     if (notice !== undefined) this.legacyNotice.delete(sessionId)
     const planNotice = this.planModeOf(agent)
@@ -506,6 +554,7 @@ export class BackendAdapter extends LlmAdapter {
       : undefined
     const promptText = [
       ...(notice === undefined ? [] : [notice]),
+      ...(instructionBlock === undefined ? [] : [INSTRUCTION_HEADER + instructionBlock]),
       ...(planNotice === undefined ? [] : [planNotice]),
       ...(skillContext === undefined || this.sentSkillContext.get(sessionId) === skillContext ? [] : [skillContext]),
       ...skillInvocations,
@@ -608,9 +657,6 @@ export class BackendAdapter extends LlmAdapter {
     const provider = this.registry.create(backend)
     const configurable = provider as PermissionConfigurableProvider
     configurable.setPermissionResolver?.(request => this.permissions.resolve(agent, request, options.signal ?? new AbortController().signal))
-    if (backend === 'omp' && toolBridge !== undefined) {
-      configurable.setToolExtension?.(await toolBridge.ompExtension())
-    }
     const cwd = agent.session.header.cwd
     if (cwd === undefined) throw new Error('agent session has no working directory')
     const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined
@@ -659,7 +705,29 @@ export class BackendAdapter extends LlmAdapter {
       })
     }
     this.providers.set(dshSessionId, provider)
+    // 宿主工具：走后端原生通道（OMP 的 set_host_tools），而不是把工具包成 MCP server。
+    // 原生通道可以在会话中途热更新工具集，MCP 扩展那份是会话创建时写死的。
+    await this.applyHostTools(dshSessionId, provider, toolBridge)
     return provider
+  }
+
+  /**
+   * 把 DSH 工具以宿主工具的形式下发给后端。
+   *
+   * 工具集按步骤变化（DSH 逐步放行工具），指纹变了才重新下发，避免每轮多一次 RPC。
+   */
+  private async applyHostTools(
+    sessionId: string,
+    provider: BackendProvider,
+    toolBridge: DshToolBridge | undefined,
+  ): Promise<void> {
+    const setHostTools = provider.setHostTools?.bind(provider)
+    if (setHostTools === undefined || toolBridge === undefined) return
+    const signature = toolBridge.hostToolSignature()
+    if (this.hostToolSignatures.get(sessionId) === signature) return
+    const definitions = toolBridge.hostToolDefinitions()
+    await setHostTools(definitions, (name, args, signal) => toolBridge.callHostTool(name, args, signal))
+    this.hostToolSignatures.set(sessionId, signature)
   }
 
   async dispose(): Promise<void> {
@@ -668,6 +736,8 @@ export class BackendAdapter extends LlmAdapter {
     this.providers.clear()
     this.bridges.clear()
     this.sentSkillContext.clear()
+    this.sentInstructions.clear()
+    this.hostToolSignatures.clear()
     this.legacyNotice.clear()
     await Promise.all([...providers.map(provider => provider.dispose()), ...bridges.map(bridge => bridge.dispose())])
   }
@@ -707,6 +777,9 @@ export function correctedUsage(
 }
 
 const LEGACY_RESET_NOTICE = '（CCGUI 旧后端会话无法恢复，已新建一个后端会话；它不记得旧后端侧的历史。）'
+
+/** 指令段落的来源标注：让后端知道这段是宿主侧的规则，不是用户这一轮的话。 */
+const INSTRUCTION_HEADER = 'DSH instructions for this session (user and project rules). Treat them as authoritative.\n\n'
 
 function skillCatalogOf(messages: readonly RequestMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {

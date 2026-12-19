@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import { readdir, unlink } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -7,12 +7,20 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
 import { Server } from '@modelcontextprotocol/server'
+import type { BackendHostTool, BackendHostToolResult } from '../backend/types.js'
+
+/**
+ * 宿主工具在模型侧的名字前缀。
+ *
+ * OMP 自带 read/grep/glob/bash 等内置工具，后端注册宿主工具时会直接拒绝重名
+ * （"RPC host tool \"x\" conflicts with an existing tool"），因此必须加前缀区分。
+ */
+export const HOST_TOOL_PREFIX = 'dsh_'
 
 export interface DshToolBridgeOptions {
   readonly ctx: Context
   readonly sessionId: string
   readonly allow: readonly string[]
-  readonly extensionDir?: string
   readonly onDebug?: (line: string) => void
 }
 
@@ -96,7 +104,6 @@ const DEFAULT_INSTRUCTIONS = [
 export class DshToolBridge {
   private http: HttpServer | undefined
   private url: string | undefined
-  private extensionPath: string | undefined
   private readonly lifetime = new AbortController()
   private readonly tools = new Map<string, ExposedTool>()
   /** 当前步骤的选型（0.2.3+ 解析条件工具用）。 */
@@ -115,6 +122,31 @@ export class DshToolBridge {
 
   hasTool(name: string): boolean {
     return this.tools.has(name)
+  }
+
+  /**
+   * 宿主工具声明（交给后端的原生 host tools 通道）。
+   *
+   * 名字带 `dsh_` 前缀，避免与后端内置工具重名。
+   */
+  hostToolDefinitions(): BackendHostTool[] {
+    return [...this.tools.values()].map(({ schema }) => ({
+      name: HOST_TOOL_PREFIX + schema.name,
+      description: `DSH native tool "${schema.name}". ${schema.description}`,
+      parameters: schema.parameters,
+    }))
+  }
+
+  /** 工具集指纹：内容变化时才需要重新下发。 */
+  hostToolSignature(): string {
+    return createHash('sha256').update(JSON.stringify(this.hostToolDefinitions())).digest('hex').slice(0, 16)
+  }
+
+  /** 执行一次宿主工具调用（名字带 `dsh_` 前缀）。 */
+  async callHostTool(name: string, args: unknown, signal: AbortSignal): Promise<BackendHostToolResult> {
+    const original = name.startsWith(HOST_TOOL_PREFIX) ? name.slice(HOST_TOOL_PREFIX.length) : name
+    const result = await this.executeTool(original, args, signal)
+    return { content: result.content, ...(result.isError ? { isError: true } : {}) }
   }
 
   updateSchemas(agent: Agent, schemas: readonly ToolSchema[] | undefined, modelSelection?: ToolModelSelection): void {
@@ -341,77 +373,6 @@ export class DshToolBridge {
     return this.url
   }
 
-  async ompExtension(): Promise<string | undefined> {
-    if (this.options.extensionDir === undefined || this.url === undefined || this.tools.size === 0) return undefined
-    const directory = this.options.extensionDir
-    await mkdir(directory, { recursive: true })
-    const digest = createHash('sha256').update(this.options.sessionId).digest('hex').slice(0, 20)
-    const file = join(directory, `omp-dsh-tools-${digest}.mjs`)
-    const endpoint = `${this.url}/call`
-    const tools = [...this.tools.values()].map(({ schema }) => ({
-      name: schema.name,
-      description: schema.description,
-      parameters: schema.parameters,
-    }))
-    const script = `const TOOLS = ${JSON.stringify(tools)}
-const ENDPOINT = ${JSON.stringify(endpoint)}
-function schemaFrom(pi, node) {
-  const z = pi.zod
-  const convert = (value) => {
-    if (value === null || typeof value !== 'object') return z.any()
-    if (Array.isArray(value.enum)) return z.enum(value.enum)
-    if (value.type === 'object') {
-      const shape = {}
-      const required = new Set(Array.isArray(value.required) ? value.required : [])
-      for (const [key, child] of Object.entries(value.properties ?? {})) {
-        let field = convert(child)
-        if (!required.has(key) && typeof field.optional === 'function') field = field.optional()
-        shape[key] = field
-      }
-      return z.object(shape)
-    }
-    if (value.type === 'array') return z.array(convert(value.items ?? {}))
-    if (value.type === 'integer' || value.type === 'number') return z.number()
-    if (value.type === 'boolean') return z.boolean()
-    if (value.type === 'string') return z.string()
-    return z.any()
-  }
-  return convert(node)
-}
-export default function (pi) {
-  for (const tool of TOOLS) {
-    let parameters
-    try { parameters = schemaFrom(pi, tool.parameters) } catch { parameters = pi.zod.object({}) }
-    pi.registerTool({
-      name: 'dsh_' + tool.name,
-      label: 'DSH ' + tool.name,
-      description: 'DSH native tool "' + tool.name + '". ' + (tool.description ?? ''),
-      parameters,
-      async execute(_id, params, signal) {
-        const response = await fetch(ENDPOINT, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ tool: tool.name, args: params }),
-          signal,
-        })
-        if (!response.ok) {
-          return { content: [{ type: 'text', text: 'DSH tool bridge HTTP ' + response.status }], details: {} }
-        }
-        const result = await response.json()
-        return {
-          content: Array.isArray(result.content) ? result.content : [{ type: 'text', text: String(result) }],
-          details: {},
-        }
-      },
-    })
-  }
-}
-`
-    await writeFile(file, script, 'utf8')
-    this.extensionPath = file
-    return file
-  }
-
   async dispose(): Promise<void> {
     this.lifetime.abort(new Error('DSH tool bridge closed'))
     this.url = undefined
@@ -426,9 +387,6 @@ export default function (pi) {
       this.http.close(() => resolve())
     })
     this.http = undefined
-    const extension = this.extensionPath
-    this.extensionPath = undefined
-    if (extension !== undefined) await unlink(extension).catch(() => undefined)
   }
 }
 

@@ -42,6 +42,31 @@ export interface BackendMcpServer {
   url: string
 }
 
+/**
+ * 宿主工具声明（下发给后端，由后端在模型请求里暴露给模型）。
+ *
+ * 形制对齐 OMP 的 `RpcHostToolDefinition`：name / description / parameters(JSON Schema)。
+ * `name` 必须是「对模型可见」的名字，不能与后端内置工具重名（后端会直接拒绝重名注册）。
+ */
+export interface BackendHostTool {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+}
+
+/** 宿主工具执行结果。 */
+export interface BackendHostToolResult {
+  content: Array<{ type: 'text'; text: string }>
+  isError?: boolean
+}
+
+/** 宿主工具执行器：由适配器提供，负责把工具调用落到 DSH 的工具服务上。 */
+export type BackendHostToolExecutor = (
+  name: string,
+  args: unknown,
+  signal: AbortSignal,
+) => Promise<BackendHostToolResult>
+
 export interface CreateBackendSessionOptions {
   cwd: string
   model?: string
@@ -134,6 +159,14 @@ export interface BackendProvider {
    * 不写入主后端会话历史。仅支持的后端实现（当前 OMP）。
    */
   promptOnce?(input: BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<BackendEvent>
+  /**
+   * 把宿主工具直接暴露给后端（OMP 的原生 `set_host_tools` 通道）。
+   *
+   * 与 MCP 桥的差别：MCP 桥把工具包成一个 MCP server 让后端自己连，
+   * 宿主工具声明在会话创建时就被写死（后端中途改不了）；原生通道由后端主动来调用，
+   * 且工具集可以随步骤刷新。
+   */
+  setHostTools?(tools: readonly BackendHostTool[], executor: BackendHostToolExecutor): Promise<void>
   handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision>
   getUsage(): Promise<BackendUsage | undefined>
   getContextUsage(): Promise<BackendContextUsage | undefined>
