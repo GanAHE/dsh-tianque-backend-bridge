@@ -51,10 +51,54 @@ export interface ControlServiceOptions {
   ompModels?: () => Promise<ControlOmpModelInfo[]>
   /** OMP models.yml provider 目录读写。 */
   ompProviders: OmpModelsService
+  /**
+   * DSH 自己的页面来源（如 web host 的 origin）。
+   *
+   * 拿到它就能把控制端点的允许来源收敛到 DSH 页面本身，
+   * 而不是「任意 loopback 端口」——那等于把端点开放给用户机器上任何一个本地网页。
+   * 拿不到时退回宽松白名单，保持对老版本宿主的兼容。
+   */
+  hostOrigins?: () => string[]
 }
 
-/** 只接受 DSH 自身页面来源，挡住其他站点的跨站调用。 */
-const ALLOWED_ORIGIN = /^(https?:\/\/(127\.0\.0\.1|localhost|tauri\.localhost)(:\d+)?|tauri:\/\/localhost)$/
+/** 桌面壳（Tauri）页面的来源：固定值，与宿主监听地址无关。 */
+const DESKTOP_ORIGINS = ['tauri://localhost', 'http://tauri.localhost']
+
+/**
+ * 宿主来源不可知时的兜底白名单：任意 loopback 端口。
+ *
+ * 只在拿不到 DSH 自己的 web host origin 时启用（老版本宿主、测试替身）。
+ */
+const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|tauri\.localhost)(:\d+)?$/
+
+/**
+ * 客户端必须带的头。
+ *
+ * 自定义头不是 CORS「简单头」，浏览器会先发预检；预检失败就意味着跨站请求
+ * 在浏览器层就被拦下，不会真正打到端点。缺这个头等于把端点暴露给任意网页的
+ * 简单 POST（`text/plain` 这类不触发预检的请求）。
+ */
+const CLIENT_HEADER = 'x-dsh-bridge'
+
+/**
+ * 判断页面来源是否可信。
+ *
+ * - 桌面壳来源恒定可信；
+ * - 宿主能给出自己的 web host origin 时，只信这一个（外加同端口的 loopback 写法）；
+ * - 宿主来源不可知时退回 loopback 白名单，保持对老版本宿主的兼容。
+ */
+export function isAllowedOrigin(origin: string | undefined, hostOrigins: readonly string[]): boolean {
+  if (origin === undefined) return true
+  if (DESKTOP_ORIGINS.includes(origin)) return true
+  if (hostOrigins.length === 0) return LOOPBACK_ORIGIN.test(origin)
+  for (const candidate of hostOrigins) {
+    if (origin === candidate) return true
+    // 同一台机器的两种 loopback 写法：DSH 页面可能用 localhost，绑定地址却是 127.0.0.1。
+    if (origin === candidate.replace('127.0.0.1', 'localhost')) return true
+    if (origin === candidate.replace('localhost', '127.0.0.1')) return true
+  }
+  return false
+}
 
 /**
  * 控制服务：host 在 127.0.0.1 起一个本地 HTTP 端点，client 直接 fetch 同步拿结果。
@@ -65,6 +109,11 @@ export class ControlService {
   private port = 0
 
   constructor(private readonly options: ControlServiceOptions) {}
+
+  /** 实际监听的端口（未启动时为 0）。 */
+  get boundPort(): number {
+    return this.port
+  }
 
   async start(): Promise<void> {
     if (this.server !== undefined) return
@@ -96,18 +145,24 @@ export class ControlService {
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const origin = req.headers.origin
-    const headers = {
-      'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': origin ?? '*',
-      'Access-Control-Allow-Headers': 'Content-Type',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    }
-    if (origin !== undefined && !ALLOWED_ORIGIN.test(origin)) {
+    const hostOrigins = this.options.hostOrigins?.() ?? []
+    const originAllowed = isAllowedOrigin(origin, hostOrigins)
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', Vary: 'Origin' }
+    // 只对通过校验的来源回显 CORS 许可；未通过的一律不带该头，浏览器读不到响应体。
+    if (originAllowed && origin !== undefined) headers['Access-Control-Allow-Origin'] = origin
+    if (origin !== undefined && !originAllowed) {
+      this.options.ctx.logger.warn(
+        `[tianque-backend-bridge] 控制端点拒绝了来源 ${origin} 的请求`,
+      )
       res.writeHead(403, headers)
       res.end(JSON.stringify({ ok: false, error: 'origin not allowed' }))
       return
     }
     if (req.method === 'OPTIONS') {
+      // 预检：浏览器不会带客户端自定义头，靠 Access-Control-Request-Headers 判断。
+      headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+      headers['Access-Control-Allow-Headers'] = `Content-Type, ${CLIENT_HEADER}`
+      headers['Access-Control-Max-Age'] = '600'
       res.writeHead(204, headers)
       res.end()
       return
@@ -115,6 +170,22 @@ export class ControlService {
     if (req.method !== 'POST' || (req.url ?? '').startsWith('/control') === false) {
       res.writeHead(404, headers)
       res.end(JSON.stringify({ ok: false, error: 'not found' }))
+      return
+    }
+    // Host 头必须指向本端点的监听端口：挡住 DNS rebinding（域名解析到 127.0.0.1）。
+    if (!this.hostAllowed(req.headers.host)) {
+      this.options.ctx.logger.warn(
+        `[tianque-backend-bridge] 控制端点拒绝了 Host ${String(req.headers.host)} 的请求`,
+      )
+      res.writeHead(403, headers)
+      res.end(JSON.stringify({ ok: false, error: 'host not allowed' }))
+      return
+    }
+    // 必须带客户端自定义头：没有它，任意网页都能用简单 POST 打到这里。
+    const clientHeader = req.headers[CLIENT_HEADER]
+    if (typeof clientHeader !== 'string' || clientHeader === '') {
+      res.writeHead(403, headers)
+      res.end(JSON.stringify({ ok: false, error: 'client header missing' }))
       return
     }
     let request: ControlRequest
@@ -127,12 +198,28 @@ export class ControlService {
     }
     let response: ControlResponse
     try {
+      if (isMutatingRequest(request)) {
+        // 端点无凭据（见 README 的信任边界说明），写操作留一条可追溯的日志。
+        this.options.ctx.logger.info(
+          `[tianque-backend-bridge] 控制端点执行写操作 ${request.action}（来源 ${origin ?? '无 Origin'}）`,
+        )
+      }
       response = await this.execute(request)
     } catch (error) {
       response = { id: request.id, ok: false, error: error instanceof Error ? error.message : String(error) }
     }
     res.writeHead(200, headers)
     res.end(JSON.stringify(response))
+  }
+
+  /** Host 头必须等于本端点的监听地址。 */
+  private hostAllowed(host: string | undefined): boolean {
+    if (host === undefined) return false
+    const port = String(this.port)
+    const normalized = host.trim().toLowerCase()
+    return normalized === `127.0.0.1:${port}`
+      || normalized === `localhost:${port}`
+      || normalized === `[::1]:${port}`
   }
 
   private async execute(request: ControlRequest): Promise<ControlResponse> {
@@ -284,8 +371,25 @@ export class ControlService {
   }
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
+/** 会改动宿主状态或用户文件的控制操作（其余都是只读查询）。 */
+export function isMutatingRequest(request: ControlRequest): boolean {
+  switch (request.action) {
+    case 'update':
+    case 'delete':
+    case 'prebind':
+      return true
+    case 'ompConfig':
+      return request.args?.ompConfig?.op === 'set' || request.args?.ompConfig?.op === 'reset'
+    case 'ompProviders': {
+      const op = request.args?.ompProviders?.op
+      return op === 'setField' || op === 'addModel' || op === 'removeModel'
+    }
+    default:
+      return false
+  }
+}
+
+function readBody(req: IncomingMessage): Promise<string> {  return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     req.on('data', chunk => chunks.push(chunk as Buffer))
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))

@@ -18,6 +18,7 @@ import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
 import { buildDiagnostics, readDebugLogTail, recordEvent } from './host/diagnostics.js'
+import { serviceOf } from './host/service-access.js'
 import { sweepStaleExtensions } from './host/tools/dsh-tool-bridge.js'
 
 export const name = 'tianque-backend-bridge'
@@ -359,6 +360,18 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     ],
     conflicts: () => conflicts,
     activeSessions: () => adapter.activeSessionCount(),
+    // 控制端点只信 DSH 自己的页面来源：拿到 web host 的 origin 后，
+    // 「任意 loopback 端口」这条口子就关掉了。
+    hostOrigins: () => {
+      const server = serviceOf<{ getOrigin?: () => string }>(ctx, 'webserver')
+      if (server === undefined || typeof server.getOrigin !== 'function') return []
+      try {
+        return [server.getOrigin()]
+      } catch {
+        // 监听还没起来时读不到 origin。
+        return []
+      }
+    },
     history: {
       ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
       ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),

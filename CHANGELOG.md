@@ -4,6 +4,28 @@
 
 ## Unreleased
 
+### 修复：控制端点的信任边界收敛
+
+- 现象：控制端点没有凭据，允许来源是「任意 loopback 端口」。用户机器上任何一个
+  监听在其它 loopback 端口的网页，都能用 `fetch` 驱动端点：触发 `omp update` /
+  `npm install -g`、改写 `~/.omp/agent/config.yml` 与 `models.yml`（含 API Key）、
+  删除后端会话。
+- 根因：`ALLOWED_ORIGIN` 允许 `http://localhost:<任意端口>`，等于把端点开放给
+  本机上任何本地网页；端点本身也没有任何凭据。
+- 修复（三层）：
+  - **来源收敛**：宿主给出 web host 的 origin（`webserver.getOrigin()`）后，只信这一个
+    （外加同端口的 `localhost`/`127.0.0.1` 两种写法）与桌面壳 `tauri://localhost`；
+    拿不到 origin 时（老版本宿主、测试替身）才退回宽松的 loopback 白名单。
+  - **客户端自定义头**：POST 必须带 `X-Dsh-Bridge`。自定义头不是 CORS 简单头，
+    浏览器会先发预检，跨站请求在浏览器层就被拦下；预检响应同步放行该头。
+  - **Host 校验**：必须指向本端点的监听端口，挡 DNS rebinding。
+- 附带：CORS 响应只在来源通过校验时回显 `Access-Control-Allow-Origin`（原先对无
+  Origin 的请求回 `*`）；写操作在 DSH 日志里留一条带来源的记录。
+- 没有引入共享密钥：client 半边跑在浏览器里，宿主的 volatile 配置引用只有 `get()`，
+  无法在运行时写入插件配置，因此两侧无法同时持有同一个秘密。残余边界写进 README。
+- 新增 `test/control-endpoint.test.mjs` 10 条：来源判定、写操作识别，以及缺自定义头、
+  外来来源、外来 Host 头、预检、正常请求六种端点行为。
+
 ### 修复：OMP 侧的 DSH 工具改走后端原生宿主工具通道
 
 - 现象：DSH 工具在 OMP 里只能通过会话创建时写死的 MCP 扩展暴露，工具集在会话中途
@@ -20,6 +42,10 @@
 - 新增测试：`test/omp-host-tools.test.mjs`（声明下发、执行回传、异常回传、无执行器
   兜底、取消中止）、`test/adapter-host-tools.test.mjs`（适配器下发与热更新）、
   `test/tool-bridge-compat.test.mjs` 补 3 条（声明前缀、指纹、执行映射）。
+- 实测（真实 omp 19.8.2 + 一个本地部署的模型）：
+  `set_host_tools` 被接受，模型选中 `dsh_echo` 后 OMP 发 `host_tool_call`，
+  宿主执行器收到 `{message:'hello-world'}` 并回传 `echo:hello-world`，模型把该返回值
+  原样复述——宿主工具通道在真实后端上跑通。
 
 ### 修复：DSH 用户与项目指令此前被桥接整条丢弃
 

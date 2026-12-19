@@ -767,7 +767,9 @@ function makeControlPanel(_scope: ConfigFormScope): ControlPanel {
           try {
             const res = await fetch(`http://127.0.0.1:${port}/control`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              // 自定义头让浏览器必须先发预检：跨站页面的请求在浏览器层就被挡住，
+              // 端点也不再依赖单一的 Origin 校验。
+              headers: { 'Content-Type': 'application/json', 'X-Dsh-Bridge': '1' },
               body,
               signal: controller.signal,
             })
