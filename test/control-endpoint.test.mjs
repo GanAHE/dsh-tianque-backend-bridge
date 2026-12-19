@@ -21,7 +21,7 @@ test('without a host origin every loopback port is trusted (old hosts)', () => {
   assert.equal(isAllowedOrigin('http://127.0.0.1:5173', []), true)
   assert.equal(isAllowedOrigin('http://localhost:5173', []), true)
   assert.equal(isAllowedOrigin('https://evil.example.com', []), false)
-  assert.equal(isAllowedOrigin('http://192.168.1.10:3000', []), false)
+  assert.equal(isAllowedOrigin('http://192.0.2.10:3000', []), false)
 })
 
 test('a known host origin narrows the allowlist to that page', () => {

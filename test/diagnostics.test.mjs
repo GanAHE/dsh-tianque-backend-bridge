@@ -11,7 +11,7 @@ import {
 
 test('diagnostics export redacts credentials at any depth', () => {
   const redacted = redactSecrets({
-    opencode: { command: 'opencode', apiKey: 'sk-secret', options: { token: 't', nested: [{ secret: 's' }] } },
+    opencode: { command: 'opencode', apiKey: 'test-key-value', options: { token: 't', nested: [{ secret: 's' }] } },
     list: [{ password: 'p' }],
     plain: 'kept',
   })
