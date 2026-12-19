@@ -311,6 +311,14 @@ export class BackendAdapter extends LlmAdapter {
     await bridge?.dispose()
   }
 
+  /** 回收并清掉某个会话缓存的后端 provider（绑定重置、切换后端时用）。 */
+  private async dropProvider(sessionId: string): Promise<void> {
+    const provider = this.providers.get(sessionId)
+    if (provider === undefined) return
+    this.providers.delete(sessionId)
+    await provider.dispose()
+  }
+
   private async toolBridgeFor(
     agent: Agent,
     schemas: GenerateOptions['tools'],
@@ -449,7 +457,14 @@ export class BackendAdapter extends LlmAdapter {
     if (resolved === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
     const { agent, sessionId } = resolved
     const decision = decideBackend(this.store, sessionId, requested, hasCommittedTurn(agent))
-    if (decision.reset) await this.store.remove(sessionId)
+    if (decision.reset) {
+      await this.store.remove(sessionId)
+      // 绑定被丢弃时，缓存的后端会话必须一起回收。
+      // 否则 providerFor 会命中缓存直接复用旧 provider（不会重建会话、也不会写回绑定），
+      // 而 store 里已经没有这条绑定，后续 store.update 会抛
+      // 「no backend session binding for DSH session」，整轮直接失败。
+      await this.dropProvider(sessionId)
+    }
     const backend = decision.backend ?? requested
     if (decision.fallback) {
       recordEvent('adapter', `backend switch ignored session=${sessionId} requested=${requested} -> ${backend}`)
@@ -577,7 +592,12 @@ export class BackendAdapter extends LlmAdapter {
       : [{ name: 'dsh-tools', url: toolBridge.endpoint }]
     const existing = this.providers.get(dshSessionId)
     if (existing !== undefined) {
-      if (existing.id === backend) return existing
+      // 复用缓存的前提是 store 里仍有同后端的绑定记录。
+      // agent/pre-step 钩子会先一步清掉未提交会话的临时绑定，这时缓存里的 provider
+      // 与 store 已经不一致：直接复用既不会重建会话也不会写回绑定，
+      // 后面 store.update 会抛「no backend session binding」把整轮打断。
+      const cached = this.store.get(dshSessionId)
+      if (existing.id === backend && cached !== undefined && cached.backend === backend) return existing
       // 未提交会话换后端（失败轮次重试）：回收旧 provider 重新建会话，不锁死（P2-14）。
       this.providers.delete(dshSessionId)
       await existing.dispose()
