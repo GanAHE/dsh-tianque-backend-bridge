@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BackendId, BackendModel, BackendProvider, BackendSession } from './types.js'
@@ -31,10 +31,62 @@ export interface BackendRegistryOptions {
   cacheTtlMs?: number
 }
 
+const MODEL_CACHE_TEMP = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.models\.tmp$/i
+const STALE_MODEL_CACHE_TEMP_MS = 5 * 60_000
+/** 缓存结构版本；模型投影新增字段（如 inputModalities）时递增，旧缓存直接作废重拉。 */
+const MODEL_CACHE_VERSION = 2
+
+/** Windows 上目标文件被另一个实例短暂读取时 rename 可能 EPERM/EBUSY，小退避重试几次。 */
+async function replaceFile(temporary: string, destination: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, destination)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt >= 4 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error
+      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)))
+    }
+  }
+}
+
+/**
+ * 清理以前并发写模型缓存遗留的临时文件（`.<uuid>.models.tmp`）。
+ * 只删超过 maxAgeMs 的，避免动到其它实例正在写的临时文件。
+ */
+export async function sweepStaleModelCacheTemps(
+  cachePath: string,
+  maxAgeMs = STALE_MODEL_CACHE_TEMP_MS,
+  now = Date.now(),
+): Promise<number> {
+  const directory = dirname(cachePath)
+  let names: string[]
+  try {
+    names = await readdir(directory)
+  } catch {
+    return 0
+  }
+  let removed = 0
+  for (const name of names) {
+    if (!MODEL_CACHE_TEMP.test(name)) continue
+    const path = join(directory, name)
+    try {
+      const info = await stat(path)
+      if (now - info.mtimeMs < maxAgeMs) continue
+      await unlink(path)
+      removed += 1
+    } catch {
+      // 已被别的实例清掉或无权访问：跳过。
+    }
+  }
+  return removed
+}
+
 export class BackendRegistry {
   private readonly providers = new Map<BackendId, BackendProviderFactory>()
   private readonly modelCache = new Map<BackendId, { at: number; key?: string; models: Array<BackendModel & { backend: BackendId }> }>()
   private readonly modelInFlight = new Map<BackendId, Promise<void>>()
+  private persistQueue: Promise<void> = Promise.resolve()
   private readonly cacheReady: Promise<void>
   private readonly cachePath: string | undefined
   private readonly cacheTtlMs: number
@@ -75,11 +127,18 @@ export class BackendRegistry {
     return catalog
   }
 
-  private async refreshModels(id: BackendId): Promise<void> {
-    if (this.modelInFlight.has(id)) return
+  private async refreshModels(id: BackendId, retryIfBusy = false): Promise<void> {
+    const running = this.modelInFlight.get(id)
+    if (running !== undefined) {
+      if (!retryIfBusy) return
+      // 之前那次发现可能读到的是改动前的目录；等它结束再拉一次。
+      await running.catch(() => undefined)
+      return await this.refreshModels(id, true)
+    }
     const discovery = (async () => {
-      const provider = this.create(id)
+      let provider: BackendProvider | undefined
       try {
+        provider = this.create(id)
         const entries = await Promise.race([
           provider.listModels(),
           new Promise<never>((_, reject) => { setTimeout(() => reject(new Error(`backend model discovery timed out: ${id}`)), 15_000).unref() }),
@@ -87,12 +146,13 @@ export class BackendRegistry {
         const models = entries.map(model => ({ ...model, backend: id }))
         const key = this.providers.get(id)?.cacheKey?.() ?? ''
         this.modelCache.set(id, { at: Date.now(), key, models })
-        await this.persistModelCache()
         this.options.onModelsUpdated?.(id)
+        // 落盘失败不能挡住内存目录更新与通知；临时文件由 persistModelCache 自己清理。
+        await this.persistModelCache().catch(() => undefined)
       } catch {
         // Keep the previous catalog; the next menu open can retry.
       } finally {
-        await provider.dispose()
+        await provider?.dispose().catch(() => undefined)
       }
     })()
     this.modelInFlight.set(id, discovery)
@@ -103,11 +163,26 @@ export class BackendRegistry {
     }
   }
 
+  /**
+   * 模型来源发生变化（控制台改了 models.yml / enabledModels）后调用：
+   * 丢掉旧目录并立即重新发现，成功后通过 onModelsUpdated 通知宿主刷新选择器。
+   */
+  async invalidateModels(backend: BackendId): Promise<void> {
+    await this.cacheReady
+    this.modelCache.delete(backend)
+    await this.refreshModels(backend, true)
+  }
+
   private async loadModelCache(): Promise<void> {
     if (this.cachePath === undefined) return
     try {
       const raw = await readFile(this.cachePath, 'utf8')
-      const parsed = JSON.parse(raw) as { backends?: Record<string, { at?: number; key?: string; models?: Array<BackendModel & { backend: BackendId }> }> }
+      const parsed = JSON.parse(raw) as { version?: number; backends?: Record<string, { at?: number; key?: string; models?: Array<BackendModel & { backend: BackendId }> }> }
+      if (parsed.version !== MODEL_CACHE_VERSION) {
+        // 结构升级（老缓存缺 inputModalities 等新字段）：不信任旧条目，下一次 listModels 立即重拉。
+        await sweepStaleModelCacheTemps(this.cachePath).catch(() => 0)
+        return
+      }
       for (const [id, entry] of Object.entries(parsed.backends ?? {})) {
         if (typeof entry.at !== 'number' || !Array.isArray(entry.models)) continue
         this.modelCache.set(id as BackendId, {
@@ -121,15 +196,30 @@ export class BackendRegistry {
         // A broken cache must not block the plugin; the next refresh replaces it.
       }
     }
+    // 以前并发写缓存会在目录里留下很多 `.<uuid>.models.tmp`；启动时清掉足够旧的残留。
+    await sweepStaleModelCacheTemps(this.cachePath).catch(() => 0)
   }
 
-  private async persistModelCache(): Promise<void> {
-    if (this.cachePath === undefined) return
-    await mkdir(dirname(this.cachePath), { recursive: true })
-    const temporary = join(dirname(this.cachePath), `.${randomUUID()}.models.tmp`)
-    const backends = Object.fromEntries([...this.modelCache.entries()].map(([id, entry]) => [id, entry]))
-    await writeFile(temporary, JSON.stringify({ version: 1, backends }, null, 2), 'utf8')
-    await rename(temporary, this.cachePath)
+  private persistModelCache(): Promise<void> {
+    const cachePath = this.cachePath
+    if (cachePath === undefined) return Promise.resolve()
+    const write = async (): Promise<void> => {
+      await mkdir(dirname(cachePath), { recursive: true })
+      const temporary = join(dirname(cachePath), `.${randomUUID()}.models.tmp`)
+      // 快照在轮到自己写时才取，避免后面排队的旧快照覆盖新目录。
+      const backends = Object.fromEntries([...this.modelCache.entries()].map(([id, entry]) => [id, entry]))
+      try {
+        await writeFile(temporary, JSON.stringify({ version: MODEL_CACHE_VERSION, backends }, null, 2), 'utf8')
+        await replaceFile(temporary, cachePath)
+      } catch (error) {
+        await unlink(temporary).catch(() => undefined)
+        throw error
+      }
+    }
+    // 同一实例内串行落盘：7 个后端并发发现时不会再互相 rename 抢同一个目标文件。
+    const next = this.persistQueue.then(write, write)
+    this.persistQueue = next.catch(() => undefined)
+    return next
   }
 
   async createSession(
