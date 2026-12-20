@@ -102,6 +102,19 @@ const volatile = <T>(schema: T): T =>
     ? (schema as { volatile: () => T }).volatile()
     : schema
 
+/**
+ * 默认透传给外部后端的 DSH 工具。
+ *
+ * 除基础读写/技能外，还包括 DSH 的 goal（get/create/update_goal）与
+ * Computer Use（cua_run_code / 原始 cua）——它们只是 DSH 原生工具的
+ * host-tool 转发，权限/沙箱/应用授权仍由 DSH 自己执行与裁决。
+ */
+const DEFAULT_TOOL_ALLOW = [
+  'skill', 'read', 'grep', 'glob',
+  'get_goal', 'create_goal', 'update_goal',
+  'cua_run_code', 'cua',
+] as const
+
 export const Config = z.object({
   omp: volatile(z.object({
     enabled: z.boolean().default(true),
@@ -135,10 +148,10 @@ export const Config = z.object({
   })),
   tools: volatile(z.object({
     enabled: z.boolean().default(true),
-    allow: z.array(z.string()).default(['skill', 'read', 'grep', 'glob']),
+    allow: z.array(z.string()).default([...DEFAULT_TOOL_ALLOW]),
   }).default({
     enabled: true,
-    allow: ['skill', 'read', 'grep', 'glob'],
+    allow: [...DEFAULT_TOOL_ALLOW],
   })),
   control: volatile(z.object({
     request: z.string().default(''),

@@ -361,15 +361,23 @@ export class OmpRpcClient extends EventEmitter {
 
   async listModels(): Promise<BackendModel[]> {
     const result = await this.request('get_available_models') as { models?: Array<Record<string, unknown>> }
-    return (result.models ?? []).map(model => ({
-      id: `${String(model.provider)}/${String(model.id)}`,
-      name: String(model.name ?? model.id),
-      provider: String(model.provider),
-      contextWindow: typeof model.contextWindow === 'number' ? model.contextWindow : undefined,
-      reasoning: model.reasoning === true
-        ? { efforts: this.thinkingEfforts(model) }
-        : undefined,
-    }))
+    return (result.models ?? []).map(model => {
+      // OMP 的 get_available_models 带回每个模型声明的 input（text/image）。
+      // 不把它映射给 DSH，CUA 截图准入会认为这条路由不支持图片（MODEL_DOES_NOT_SUPPORT_IMAGES）。
+      const inputs = Array.isArray(model.input)
+        ? model.input.filter((value): value is 'text' | 'image' => value === 'text' || value === 'image')
+        : undefined
+      return {
+        id: `${String(model.provider)}/${String(model.id)}`,
+        name: String(model.name ?? model.id),
+        provider: String(model.provider),
+        contextWindow: typeof model.contextWindow === 'number' ? model.contextWindow : undefined,
+        ...(inputs === undefined ? {} : { inputModalities: inputs }),
+        reasoning: model.reasoning === true
+          ? { efforts: this.thinkingEfforts(model) }
+          : undefined,
+      }
+    })
   }
 
   private thinkingEfforts(model: Record<string, unknown>): Array<{ id: string; name: string }> {

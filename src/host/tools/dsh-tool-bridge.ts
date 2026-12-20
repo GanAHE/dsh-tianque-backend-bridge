@@ -8,6 +8,7 @@ import type { ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
 import { Server } from '@modelcontextprotocol/server'
 import type { BackendHostTool, BackendHostToolResult } from '../backend/types.js'
+import { rootOf, serviceOf } from '../service-access.js'
 
 /**
  * 宿主工具在模型侧的名字前缀。
@@ -89,9 +90,41 @@ function lookupDefinition(tools: ToolsFacade, name: string, agent: unknown, tool
   }
 }
 
-interface BridgeContent {
-  type: 'text'
-  text: string
+type BridgeContent =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+
+/** DSH systemPrompt 的最小读取面；只用来拿下面两段工具用法说明。 */
+interface SystemPromptFacade {
+  assemble?: (context: Record<string, unknown>) => Promise<{
+    sections?: ReadonlyArray<{ name?: unknown; text?: unknown; retire?: unknown }>
+  }>
+}
+
+/** DSH attachment store 的最小读取面：把工具结果里的图片引用换成后端可消费的字节。 */
+interface AttachmentStoreFacade {
+  readImage?: (ref: unknown, signal?: AbortSignal) => Promise<{
+    ref?: { mediaType?: unknown }
+    data?: unknown
+  }>
+}
+
+/**
+ * DSH 原生工具在系统提示词里的用法说明 section。
+ *
+ * - `tool:goal`：dsh-tool-goal 写入的目标生命周期规则（创建 / 续跑 / 完成 / 阻塞）；
+ * - `computer-use:dsh-cua`：dsh-cua 写入的 `cua` 对象 API 与操作规范。
+ *
+ * 外部后端有自己的系统提示词，不会自动看到这两段。工具 schema 的描述里没有
+ * `cua` 对象的方法签名，也没有 goal 的续跑/阻塞规则；不转发说明时，模型即使
+ * 拿到了 host tool 也不知道怎么正确使用。
+ */
+const NATIVE_GUIDANCE_SECTIONS: Record<string, string> = {
+  get_goal: 'tool:goal',
+  create_goal: 'tool:goal',
+  update_goal: 'tool:goal',
+  cua_run_code: 'computer-use:dsh-cua',
+  cua: 'computer-use:dsh-cua',
 }
 
 const DEFAULT_INSTRUCTIONS = [
@@ -106,6 +139,8 @@ export class DshToolBridge {
   private url: string | undefined
   private readonly lifetime = new AbortController()
   private readonly tools = new Map<string, ExposedTool>()
+  /** 当前工具集对应的 DSH 系统提示词说明（工具名 → 说明文本）。 */
+  private readonly guidance = new Map<string, string>()
   /** 当前步骤的选型（0.2.3+ 解析条件工具用）。 */
   private modelSelection: ToolModelSelection | undefined
   private readonly transports = new Map<string, { server: Server; transport: NodeStreamableHTTPServerTransport }>()
@@ -124,6 +159,13 @@ export class DshToolBridge {
     return this.tools.has(name)
   }
 
+  private descriptionFor(schema: ToolSchema): string {
+    const base = `DSH native tool "${schema.name}". ${schema.description}`
+    const guidance = this.guidance.get(schema.name)
+    if (guidance === undefined) return base
+    return `${base}\n\nDSH system-prompt guidance for this tool follows. Follow it when using the tool.\n\n${guidance}`
+  }
+
   /**
    * 宿主工具声明（交给后端的原生 host tools 通道）。
    *
@@ -132,7 +174,7 @@ export class DshToolBridge {
   hostToolDefinitions(): BackendHostTool[] {
     return [...this.tools.values()].map(({ schema }) => ({
       name: HOST_TOOL_PREFIX + schema.name,
-      description: `DSH native tool "${schema.name}". ${schema.description}`,
+      description: this.descriptionFor(schema),
       parameters: schema.parameters,
     }))
   }
@@ -151,6 +193,7 @@ export class DshToolBridge {
 
   updateSchemas(agent: Agent, schemas: readonly ToolSchema[] | undefined, modelSelection?: ToolModelSelection): void {
     this.tools.clear()
+    this.guidance.clear()
     if (modelSelection !== undefined) this.modelSelection = modelSelection
     if (schemas === undefined) return
     const tools = toolsFacade(this.options.ctx)
@@ -174,6 +217,79 @@ export class DshToolBridge {
       this.tools.set(schema.name, { schema, definition })
     }
     this.options.onDebug?.(`tool bridge schemas=${[...this.tools.keys()].join(',')}`)
+  }
+
+  /**
+   * 取当前工具集对应的 DSH 系统提示词说明，附加到宿主工具描述里。
+   *
+   * DSH 把 tool:goal / computer-use:dsh-cua 注册为 scoped prompt section；
+   * 通过 systemPrompt.assemble 只读地取这两个 section（不写会话），不转发整份
+   * DSH 系统提示词（外部后端有自己的 system prompt）。任何宿主差异/失败都只
+   * 记为 debug，不影响对话本身。
+   */
+  async refreshGuidance(agent: Agent, signal?: AbortSignal): Promise<void> {
+    const bySection = new Map<string, string[]>()
+    for (const name of this.tools.keys()) {
+      const section = NATIVE_GUIDANCE_SECTIONS[name]
+      if (section === undefined) continue
+      const names = bySection.get(section)
+      if (names === undefined) bySection.set(section, [name])
+      else names.push(name)
+    }
+    this.guidance.clear()
+    if (bySection.size === 0) return
+    const ctx = this.options.ctx
+    const systemPrompt = serviceOf<SystemPromptFacade>(ctx, 'systemPrompt')
+      ?? serviceOf<SystemPromptFacade>(rootOf(ctx) ?? ctx, 'systemPrompt')
+    if (typeof systemPrompt?.assemble !== 'function') {
+      this.options.onDebug?.('native tool guidance unavailable: systemPrompt service not found')
+      return
+    }
+    try {
+      const assembly = await systemPrompt.assemble({
+        agent,
+        session: (agent as unknown as { session?: unknown }).session,
+        scope: agent,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      for (const [section, names] of bySection) {
+        const text = (assembly.sections ?? [])
+          .filter(entry => entry.name === section && entry.retire !== true && typeof entry.text === 'string')
+          .map(entry => String(entry.text).trim())
+          .filter(entry => entry !== '')
+          .join('\n\n')
+        if (text === '') continue
+        for (const name of names) this.guidance.set(name, text)
+      }
+    } catch (error) {
+      this.options.onDebug?.(`native tool guidance unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private async forwardImage(block: Record<string, unknown>, signal: AbortSignal): Promise<BridgeContent> {
+    const ctx = this.options.ctx
+    const attachments = serviceOf<AttachmentStoreFacade>(ctx, 'attachments')
+      ?? serviceOf<AttachmentStoreFacade>(rootOf(ctx) ?? ctx, 'attachments')
+    if (attachments === undefined || typeof attachments.readImage !== 'function') {
+      return { type: 'text', text: '[DSH image block omitted: attachment service is unavailable.]' }
+    }
+    try {
+      const stored = await attachments.readImage(block.attachment, signal)
+      const data = stored?.data
+      if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+        return { type: 'text', text: '[DSH image block omitted: attachment data is empty.]' }
+      }
+      const ref = block.attachment as { mediaType?: unknown } | undefined
+      const mediaType = typeof stored.ref?.mediaType === 'string'
+        ? stored.ref.mediaType
+        : typeof ref?.mediaType === 'string' ? ref.mediaType : 'image/png'
+      return { type: 'image', data: Buffer.from(data).toString('base64'), mimeType: mediaType }
+    } catch (error) {
+      return {
+        type: 'text',
+        text: `[DSH image block omitted: ${error instanceof Error ? error.message : String(error)}]`,
+      }
+    }
   }
 
   private async executeTool(name: string, args: unknown, signal: AbortSignal): Promise<{ content: BridgeContent[]; isError: boolean }> {
@@ -211,12 +327,20 @@ export class DshToolBridge {
         }),
       )
       const result = batch.results[0]?.result as
-        | { isError?: boolean; content?: Array<{ type: string; text?: string }>; error?: { message?: string } }
+        | { isError?: boolean; content?: Array<Record<string, unknown>>; error?: { message?: string } }
         | undefined
-      const content = (result?.content ?? [])
-        .flatMap(block => (block.type === 'text' && typeof block.text === 'string'
-          ? [{ type: 'text' as const, text: block.text }]
-          : []))
+      const content: BridgeContent[] = []
+      for (const block of result?.content ?? []) {
+        if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+          content.push({ type: 'text', text: block.text })
+          continue
+        }
+        if (block !== null && typeof block === 'object' && block.type === 'image') {
+          // CUA 的截图会随工具结果返回（ImageBlock 带 attachment 引用）。只转文本会把
+          // 图片整块丢掉，后端模型看不到屏幕就无法做 Computer Use。
+          content.push(await this.forwardImage(block, signal))
+        }
+      }
       if (content.length === 0) {
         content.push({
           type: 'text',
@@ -246,7 +370,7 @@ export class DshToolBridge {
     server.setRequestHandler('tools/list', async () => ({
       tools: [...this.tools.values()].map(({ schema }) => ({
         name: schema.name,
-        description: schema.description,
+        description: this.descriptionFor(schema),
         inputSchema: { ...schema.parameters, type: 'object' as const },
       })),
     }))

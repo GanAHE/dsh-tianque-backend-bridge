@@ -6,6 +6,8 @@ export interface BackendModel {
   name: string
   provider: string
   contextWindow?: number
+  /** 后端声明的输入模态（如 text/image）；未知时省略，不能当作“不支持图片”。 */
+  inputModalities?: readonly ('text' | 'image')[]
   reasoning?: {
     efforts: Array<{ id: string; name: string }>
     defaultEffort?: string
@@ -55,8 +57,13 @@ export interface BackendHostTool {
 }
 
 /** 宿主工具执行结果。 */
+/** 宿主工具结果内容：与 OMP host tools / MCP 的 content block 兼容（图片为 base64）。 */
+export type BackendHostToolContent =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+
 export interface BackendHostToolResult {
-  content: Array<{ type: 'text'; text: string }>
+  content: BackendHostToolContent[]
   isError?: boolean
 }
 

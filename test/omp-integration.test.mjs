@@ -9,7 +9,7 @@ import { OmpBackendProvider } from '../lib/types/host/backends/omp-provider.js'
  * 覆盖模型列表、档位被拒、prompt 流和运行中关闭。
  */
 function createStubOmp ({
-  models = [{ provider: 'laptop', id: 'qwen', name: 'qwen', contextWindow: 200000, reasoning: true, thinking: { efforts: ['low', 'high'] } }],
+  models = [{ provider: 'laptop', id: 'qwen', name: 'qwen', contextWindow: 200000, input: ['text', 'image'], reasoning: true, thinking: { efforts: ['low', 'high'] } }],
   promptDelayMs = 0,
   /** 后端会话的初始模型；与 DSH 请求的模型不同，用来验证模型真的下发。 */
   initialModel,
@@ -101,6 +101,7 @@ test('OMP model discovery keeps per-model thinking efforts and context window', 
   assert.equal(models.length, 1)
   assert.equal(models[0].id, 'laptop/qwen')
   assert.equal(models[0].contextWindow, 200000)
+  assert.deepEqual(models[0].inputModalities, ['text', 'image'], 'OMP input modalities drive DSH image-route checks (CUA screenshots)')
   assert.deepEqual(models[0].reasoning.efforts.map(entry => entry.id), ['low', 'high'])
 })
 

@@ -27,7 +27,7 @@ import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
 import { createHash } from 'node:crypto'
-import { rootAgentsOf, serviceOf, unwrapService } from '../service-access.js'
+import { rootAgentsOf, rootOf, serviceOf, unwrapService } from '../service-access.js'
 
 /** agents 注册表接口：get(id) 取 live agent；list 用于还原被改写的 sessionId。 */
 interface AgentsRegistry {
@@ -47,18 +47,54 @@ interface ActiveSteer {
   steer(text: string, images: Array<{ data: string; mimeType: string }>): Promise<void>
 }
 
-/** 抽取 user 消息的文本与图片块（extractPrompt 与插话转发共用）。 */
-function contentOf(content: readonly unknown[] | undefined): { text: string; images: Array<{ data: string; mimeType: string }> } {
+/** DSH attachment store 的最小读取面：把消息里的图片引用读成字节。 */
+interface AttachmentStoreFacade {
+  readImage?: (ref: unknown, signal?: AbortSignal) => Promise<{
+    ref?: { mediaType?: unknown }
+    data?: unknown
+  }>
+}
+
+/**
+ * 抽取 user 消息的文本与图片块（extractPrompt 与插话转发共用）。
+ *
+ * DSH 0.3 的 ImageBlock 是 `{ type:'image', attachment:{ attachmentId, mediaType, ... } }`，
+ * 不带 base64；必须通过 attachment store 读字节。兼容旧形状（data/base64 直接内联）。
+ */
+async function contentOf(
+  ctx: Context,
+  content: readonly unknown[] | undefined,
+  signal?: AbortSignal,
+): Promise<{ text: string; images: Array<{ data: string; mimeType: string }> }> {
   const text: string[] = []
   const images: Array<{ data: string; mimeType: string }> = []
   for (const raw of content ?? []) {
-    const block = raw as { type?: string; text?: string; attachment?: unknown } | undefined
+    const block = raw as { type?: string; text?: string; attachment?: unknown; offloaded?: unknown } | undefined
     if (block === undefined) continue
     if (block.type === 'text' && typeof block.text === 'string') text.push(block.text)
     if (block.type === 'image') {
-      const attachment = block.attachment as { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown } | undefined
-      const data = typeof attachment?.data === 'string' ? attachment.data : typeof attachment?.base64 === 'string' ? attachment.base64 : undefined
-      const mimeType = typeof attachment?.mimeType === 'string' ? attachment.mimeType : typeof attachment?.mime_type === 'string' ? attachment.mime_type : 'image/png'
+      if (block.offloaded === true) continue
+      const attachment = block.attachment as
+        | { data?: unknown; base64?: unknown; mimeType?: unknown; mime_type?: unknown; attachmentId?: unknown; mediaType?: unknown }
+        | undefined
+      let data = typeof attachment?.data === 'string' ? attachment.data : typeof attachment?.base64 === 'string' ? attachment.base64 : undefined
+      let mimeType = typeof attachment?.mimeType === 'string' ? attachment.mimeType : typeof attachment?.mime_type === 'string' ? attachment.mime_type : 'image/png'
+      if (data === undefined && typeof attachment?.attachmentId === 'string') {
+        const store = serviceOf<AttachmentStoreFacade>(ctx, 'attachments')
+          ?? serviceOf<AttachmentStoreFacade>(rootOf(ctx) ?? ctx, 'attachments')
+        if (typeof store?.readImage === 'function') {
+          try {
+            const stored = await store.readImage(attachment, signal)
+            if (stored?.data instanceof Uint8Array && stored.data.byteLength > 0) {
+              data = Buffer.from(stored.data).toString('base64')
+              if (typeof stored.ref?.mediaType === 'string') mimeType = stored.ref.mediaType
+              else if (typeof attachment.mediaType === 'string') mimeType = attachment.mediaType
+            }
+          } catch {
+            // 读图失败与旧实现一致：跳过该图片，不让整轮失败。
+          }
+        }
+      }
       if (data !== undefined) images.push({ data, mimeType })
     }
   }
@@ -260,7 +296,7 @@ export class BackendAdapter extends LlmAdapter {
     const inbox = (agent as unknown as { inbox?: { nextStep?: readonly SteerMessageLike[]; remove?: (id: string) => boolean } }).inbox
     if (inbox?.nextStep === undefined || !inbox.nextStep.some(entry => entry.id === message.id)) return
     if (typeof inbox.remove !== 'function') return
-    const input = contentOf(message.content)
+    const input = await contentOf(this.ctx, message.content)
     if (input.text.trim() === '' && input.images.length === 0) return
     try {
       await handler.steer(input.text, input.images)
@@ -363,6 +399,7 @@ export class BackendAdapter extends LlmAdapter {
     agent: Agent,
     schemas: GenerateOptions['tools'],
     modelSelection?: ToolModelSelection,
+    signal?: AbortSignal,
   ): Promise<DshToolBridge | undefined> {
     const settings = this.options.tools
     if (settings?.enabled !== true || settings.allow.length === 0 || schemas === undefined) return undefined
@@ -378,6 +415,9 @@ export class BackendAdapter extends LlmAdapter {
       this.bridges.set(sessionId, bridge)
     }
     bridge.updateSchemas(agent, schemas, modelSelection)
+    // 把 DSH 系统提示词里 goal / Computer Use 的用法说明附到宿主工具描述上；
+    // 外部后端看不到 DSH 自己的 system prompt，缺了这段模型不会用 cua / goal 工具。
+    await bridge.refreshGuidance(agent, signal)
     if (!bridge.active) {
       try {
         await bridge.start()
@@ -409,6 +449,7 @@ export class BackendAdapter extends LlmAdapter {
       id: model.id,
       name: model.name,
       description: model.provider,
+      ...(model.inputModalities === undefined ? {} : { inputModalities: model.inputModalities }),
     }))
   }
 
@@ -423,6 +464,7 @@ export class BackendAdapter extends LlmAdapter {
       name: found?.name ?? model,
       description: found?.provider,
       context: found?.contextWindow === undefined ? undefined : { contextWindow: found.contextWindow },
+      ...(found?.inputModalities === undefined ? {} : { inputModalities: found.inputModalities }),
       reasoning: found?.reasoning === undefined ? undefined : {
         efforts: found.reasoning.efforts.map(effort => ({
           id: ReasoningEffortId(effort.id),
@@ -518,7 +560,7 @@ export class BackendAdapter extends LlmAdapter {
         provider: options.provider,
         model: options.model,
         ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
-      })
+      }, options.signal)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       recordEvent('adapter', `tool bridge unavailable: ${message}`)
@@ -537,7 +579,7 @@ export class BackendAdapter extends LlmAdapter {
     const modelContextWindow = await this.resolveModel(options.provider, model)
       .then(info => info.context?.contextWindow)
       .catch(() => undefined)
-    const prompt = extractPrompt(options.messages)
+    const prompt = await extractPrompt(this.ctx, options.messages, options.signal)
     const skillContext = toolBridge?.hasTool('skill') === true ? skillCatalogOf(options.messages) : undefined
     const skillInvocations = skillInvocationsOf(options.messages)
     // DSH 的用户/项目指令（AGENTS.md 一类）以 agent-instructions 消息存在，
@@ -797,12 +839,21 @@ function skillCatalogOf(messages: readonly RequestMessage[]): string | undefined
   return undefined
 }
 
-function extractPrompt(messages: readonly RequestMessage[]): { text: string; images: Array<{ data: string; mimeType: string }> } {
+async function extractPrompt(
+  ctx: Context,
+  messages: readonly RequestMessage[],
+  signal?: AbortSignal,
+): Promise<{ text: string; images: Array<{ data: string; mimeType: string }> }> {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
     if (message?.role !== 'user') continue
-    if ('source' in message && message.source !== undefined && message.source.kind !== 'user') continue
-    return contentOf(message.content as readonly unknown[])
+    if ('source' in message && message.source !== undefined) {
+      const kind = (message.source as { kind?: unknown }).kind
+      // goal-round-driver 的自动续跑提示是 source.kind === 'goal' 的 user 消息；
+      // 只认 'user' 会把它整条丢掉，桥接随后报 empty user prompt，goal 无法续跑。
+      if (kind !== 'user' && kind !== 'goal') continue
+    }
+    return await contentOf(ctx, message.content as readonly unknown[], signal)
   }
   return { text: '', images: [] }
 }
