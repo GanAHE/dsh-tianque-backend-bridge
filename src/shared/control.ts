@@ -73,7 +73,7 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig' | 'ompProviders'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig' | 'ompProviders' | 'ompMemory'
 
 
 /** OMP provider 目录里单个模型（models.yml）。 */
@@ -158,6 +158,37 @@ export interface ControlOmpConfigResult {
   models?: ControlOmpModelInfo[]
 }
 
+/** OMP 记忆库单条记录（mnemopi SQLite 的 episodic_memory 投影）。 */
+export interface ControlOmpMemoryRecord {
+  id: string
+  content: string
+  source?: string
+  timestamp?: string
+  sessionId?: string
+  importance?: number
+  memoryType?: string
+  tier?: number
+  scope?: string
+  createdAt?: string
+}
+
+export interface ControlOmpMemoryArgs {
+  op: 'list' | 'delete' | 'status'
+  id?: string
+  limit?: number
+}
+
+export interface ControlOmpMemoryResult {
+  op: 'list' | 'delete' | 'status'
+  dbPath?: string
+  dbExists?: boolean
+  count?: number
+  memories?: ControlOmpMemoryRecord[]
+  id?: string
+  deleted?: boolean
+  note?: string
+}
+
 /** 诊断导出：可直接保存成文件的 JSON 文本。 */
 export interface ControlDiagnosticsResult {
   filename: string
@@ -185,6 +216,7 @@ export interface ControlRequest {
     prebind?: ControlPrebindArgs
     ompConfig?: ControlOmpConfigArgs
     ompProviders?: ControlOmpProvidersArgs
+    ompMemory?: ControlOmpMemoryArgs
   }
 }
 
@@ -205,6 +237,7 @@ export type ControlResponseData =
   | ControlDiagnosticsResult
   | ControlOmpConfigResult
   | ControlOmpProvidersResult
+  | ControlOmpMemoryResult
 
 export interface ControlResponse {
   id: string

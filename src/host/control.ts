@@ -12,11 +12,13 @@ import {
   type ControlOmpConfigResult,
   type ControlOmpModelInfo,
   type ControlOmpProvidersArgs,
+  type ControlOmpMemoryArgs,
   type ControlStatus,
   type ControlUpdateResult,
 } from '../shared/control.js'
 import type { OmpConfigService } from './omp-config.js'
 import type { OmpModelsService } from './omp-models.js'
+import type { OmpMemoryService } from './omp-memory.js'
 import { BACKEND_LABELS, type BackendId } from '../shared/routes.js'
 import type { BackendSessionStore } from './backend/registry.js'
 import type { BackendSessionCatalog } from './session-catalog.js'
@@ -51,6 +53,8 @@ export interface ControlServiceOptions {
   ompModels?: () => Promise<ControlOmpModelInfo[]>
   /** OMP models.yml provider 目录读写。 */
   ompProviders: OmpModelsService
+  /** OMP 记忆存储查看/删除（mnemopi SQLite）。 */
+  ompMemory: OmpMemoryService
   /**
    * DSH 自己的页面来源（如 web host 的 origin）。
    *
@@ -254,6 +258,11 @@ export class ControlService {
         if (args === undefined) throw new Error('ompProviders 需要 ompProviders 参数')
         return { id: request.id, ok: true, data: await this.options.ompProviders.handle(args) }
       }
+      case 'ompMemory': {
+        const args: ControlOmpMemoryArgs | undefined = request.args?.ompMemory
+        if (args === undefined) throw new Error('ompMemory 需要 ompMemory 参数')
+        return { id: request.id, ok: true, data: await this.options.ompMemory.handle(args) }
+      }
       case 'sessions': {
         const backend = request.args?.backend as BackendId | undefined
         if (backend === undefined) throw new Error('sessions 需要 backend 参数')
@@ -384,6 +393,8 @@ export function isMutatingRequest(request: ControlRequest): boolean {
       const op = request.args?.ompProviders?.op
       return op === 'setField' || op === 'addModel' || op === 'removeModel'
     }
+    case 'ompMemory':
+      return request.args?.ompMemory?.op === 'delete'
     default:
       return false
   }

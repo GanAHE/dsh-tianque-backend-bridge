@@ -45,6 +45,8 @@ test('write operations are recognised', () => {
   assert.equal(isMutatingRequest({ id: '1', action: 'update', args: { backend: 'omp' } }), true)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompConfig', args: { ompConfig: { op: 'set' } } }), true)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompProviders', args: { ompProviders: { op: 'setField' } } }), true)
+  assert.equal(isMutatingRequest({ id: '1', action: 'ompMemory', args: { ompMemory: { op: 'list' } } }), false)
+  assert.equal(isMutatingRequest({ id: '1', action: 'ompMemory', args: { ompMemory: { op: 'delete', id: 'm1' } } }), true)
 })
 
 // ---- 端点行为 ----

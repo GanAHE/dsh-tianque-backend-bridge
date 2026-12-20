@@ -14,6 +14,7 @@ import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/route
 import { ControlService } from './host/control.js'
 import { OmpConfigService } from './host/omp-config.js'
 import { OmpModelsService } from './host/omp-models.js'
+import { OmpMemoryService } from './host/omp-memory.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
@@ -329,12 +330,25 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
   })
   const ompConfig = new OmpConfigService({ command: () => current().omp.command })
   const ompProviders = new OmpModelsService()
+  // 记忆存储：显式路径优先取 mnemopi.dbPath 配置，缺省回退候选路径探测。
+  const ompMemory = new OmpMemoryService({
+    dbPath: async () => {
+      try {
+        const result = await ompConfig.handle({ op: 'list' })
+        const value = result.entries?.['mnemopi.dbPath']?.value
+        return typeof value === 'string' ? value : undefined
+      } catch {
+        return undefined
+      }
+    },
+  })
   const control = new ControlService({
     ctx,
     store,
     catalog,
     ompConfig,
     ompProviders,
+    ompMemory,
     ompModels: async () => (await registry.listModels('omp')).map(model => ({
       id: model.id,
       name: model.name,

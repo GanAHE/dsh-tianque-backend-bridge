@@ -1,0 +1,166 @@
+import { type CSSProperties, type ReactNode } from 'react'
+import type { ControlRequest } from '../shared/control.js'
+
+/** 与 host 控制端点通信的最小面（与 index.tsx 的 ControlPanel 结构一致）。 */
+export interface ControlPanel {
+  request<T = unknown>(action: ControlRequest['action'], args?: ControlRequest['args'], timeoutMs?: number): Promise<T>
+}
+
+/** 方案 B v2 配色：集中定义，便于后续主题化或接入 DSH 变量。 */
+export const PAL = {
+  bg: '#161719',
+  panel: '#1C1D21',
+  card: '#1F2024',
+  card2: '#26272C',
+  border: '#2C2E35',
+  border2: '#3A3D47',
+  text: '#E7E8EA',
+  text2: '#A7ABB4',
+  text3: '#6E727C',
+  accent: '#5B8DEF',
+  accentStrong: '#4176E6',
+  accentSoft: 'rgba(91,141,239,0.14)',
+  accentText: '#8FB3F5',
+  violet: '#9E8CFA',
+  green: '#46B880',
+  amber: '#E8A33D',
+  red: '#E5605F',
+  greenSoft: 'rgba(70,184,128,0.15)',
+  amberSoft: 'rgba(232,163,61,0.15)',
+  redSoft: 'rgba(229,96,95,0.15)',
+} as const
+
+function trimZero(value: number): string {
+  return String(Math.round(value * 10) / 10)
+}
+
+/** 上下文窗口数值 → 紧凑显示（200000 → 200K）。 */
+export function formatCtx(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) return '—'
+  if (value >= 1_000_000) return `${trimZero(value / 1_000_000)}M`
+  if (value >= 1_000) return `${Math.round(value / 1_000)}K`
+  return String(value)
+}
+
+/** 分段选项卡（页签 / 渠道共用）。 */
+export function Segmented(props: {
+  options: ReadonlyArray<{ value: string; label: string; count?: number }>
+  value: string
+  onChange: (value: string) => void
+  style?: CSSProperties
+}): ReactNode {
+  const { options, value, onChange, style } = props
+  return (
+    <div
+      role="tablist"
+      style={{ display: 'inline-flex', gap: 2, background: PAL.card2, border: `1px solid ${PAL.border}`, borderRadius: 8, padding: 3, ...style }}
+    >
+      {options.map(option => {
+        const selected = option.value === value
+        return (
+          <button
+            key={option.value}
+            role="tab"
+            aria-selected={selected}
+            onClick={() => onChange(option.value)}
+            style={{
+              border: 'none', borderRadius: 999, padding: '5px 13px', fontSize: 12, cursor: 'pointer',
+              background: selected ? PAL.accentStrong : 'transparent',
+              color: selected ? '#FFFFFF' : PAL.text2,
+              fontWeight: selected ? 600 : 400, whiteSpace: 'nowrap',
+              boxShadow: selected ? '0 1px 5px rgba(65,118,230,.45)' : 'none',
+              transition: 'background .12s, color .12s, box-shadow .12s',
+            }}
+          >
+            {option.count === undefined ? option.label : `${option.label} · ${option.count}`}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/** 开关。 */
+export function Switch(props: { on: boolean; onChange?: (on: boolean) => void; disabled?: boolean }): ReactNode {
+  const { on, onChange, disabled } = props
+  return (
+    <button
+      role="switch"
+      aria-checked={on}
+      disabled={disabled}
+      onClick={() => onChange?.(!on)}
+      style={{
+        width: 34, height: 20, borderRadius: 999, flexShrink: 0, padding: 0, position: 'relative',
+        border: `1px solid ${on ? PAL.accent : PAL.border2}`, background: on ? PAL.accent : PAL.card2,
+        cursor: disabled === true ? 'default' : 'pointer',
+      }}
+    >
+      <span style={{ position: 'absolute', top: 2, left: on ? 16 : 2, width: 14, height: 14, borderRadius: '50%', background: on ? '#FFFFFF' : PAL.text3, transition: 'left .12s' }} />
+    </button>
+  )
+}
+
+/** 状态徽标（点击即启停）。 */
+export function StatusPill(props: { enabled: boolean; onToggle: () => void }): ReactNode {
+  const { enabled, onToggle } = props
+  return (
+    <button
+      onClick={onToggle}
+      title={enabled ? '点击停用' : '点击启用'}
+      style={{
+        display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer',
+        border: `1px solid ${enabled ? PAL.green : PAL.border2}`, borderRadius: 999,
+        background: enabled ? PAL.greenSoft : 'transparent', color: enabled ? PAL.green : PAL.text3,
+        fontSize: 11, fontWeight: 600, padding: '3px 10px',
+      }}
+    >
+      <span style={{ width: 6, height: 6, borderRadius: '50%', background: enabled ? PAL.green : PAL.text3 }} />
+      {enabled ? '已启用' : '已停用'}
+    </button>
+  )
+}
+
+/** 单选 chip 组。 */
+export function ChipGroup(props: { options: ReadonlyArray<string>; value?: string; onChange: (value: string) => void }): ReactNode {
+  const { options, value, onChange } = props
+  return (
+    <div style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>
+      {options.map(option => {
+        const selected = option === value
+        return (
+          <button
+            key={option}
+            onClick={() => onChange(option)}
+            style={{
+              border: `1px solid ${selected ? PAL.accent : PAL.border}`, borderRadius: 7,
+              background: selected ? PAL.accentSoft : 'transparent',
+              color: selected ? PAL.accentText : PAL.text2,
+              fontSize: 11.5, padding: '4px 10px', cursor: 'pointer', fontWeight: selected ? 600 : 400,
+            }}
+          >
+            {option}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/** 设置行：说明在左、控件在右（能力 / 高级页共用）。 */
+export function SetRow(props: { label: string; desc?: string; children: ReactNode }): ReactNode {
+  const { label, desc, children } = props
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 16, padding: '10px 0', borderBottom: `1px solid ${PAL.border}` }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 12.5, color: PAL.text, fontWeight: 500 }}>{label}</div>
+        {desc === undefined ? null : <div style={{ fontSize: 11, color: PAL.text3, marginTop: 2 }}>{desc}</div>}
+      </div>
+      <div style={{ flexShrink: 0 }}>{children}</div>
+    </div>
+  )
+}
+
+/** 卡片头的品牌竖条（方案 B 用紫色，仅品牌位）。 */
+export function AccentBar(props: { color?: string }): ReactNode {
+  return <span style={{ width: 3, alignSelf: 'stretch', minHeight: 16, borderRadius: 2, background: props.color ?? PAL.violet }} />
+}
