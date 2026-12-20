@@ -87,6 +87,8 @@ dsh --profile bridge-test --dump-config
 - OMP RPC-ui：模型、thinking、plan 命令、权限、文本/思考、usage/context
 - 会话后端 sidecar：首次回复后钉住后端，切换请求降级为一次性提示并继续使用已绑定后端；`sessions.json` 启动自愈
 - DSH 工具桥：ACP 后端走 `mcpServers`（按 agentCapabilities 校验），OMP 走后端原生宿主工具通道（`set_host_tools`），工具集随步骤变化可热更新
+- DSH Goal / Computer Use 透传：默认 allow 包含 `get_goal` / `create_goal` / `update_goal` / `cua_run_code` / `cua`；`tool:goal`、`computer-use:dsh-cua` 两段 DSH 提示词说明附在宿主工具描述后下发给外部模型；goal 自动续跑提示（`source.kind === 'goal'`）照常进入后端；CUA 截图与用户上传的图片按 attachment 引用读出并转成后端可消费的图片块；OMP 模型 `input` 模态映射给 DSH（支持图片的模型才放行 CUA 截图）
+- OMP 控制台模型管理：模型页展示 `models.yml` 与可用模型的并集（已配置未启用的模型也能看到并启用）；新增模型自动追加进 `enabledModels`；配置或目录变化后立即刷新 DSH 模型目录缓存
 - DSH 用户/项目指令（AGENTS.md 一类）随首轮与变更时透传给后端，后端模型能看到用户自己写的规则
 - DSH skill catalog 注入；外部模型通过 DSH `skill` / `dsh_skill` 加载技能
 - CCGUI 旧会话恢复：接管 7 个 `cli-*` 会话并从 replayState 恢复后端会话（别名与设计标识归一化对齐）
@@ -94,7 +96,7 @@ dsh --profile bridge-test --dump-config
 暂未实现：
 
 - 外部工具调用镜像成 DSH 原生工具卡
-- DSH tools 的全量透传（当前默认只开放 skill/read/grep/glob）
+- DSH tools 的全量透传（当前默认开放 skill/read/grep/glob 以及 goal / Computer Use 工具；其余工具可在配置中用 allow 列表开启）
 - 跨后端切换、handoff、旧会话转 subagent
 - 配置页开关的热更新（当前修改后需重启插件）
 

@@ -4,6 +4,37 @@
 
 ## Unreleased
 
+### 修复：OMP 模型「已存在但不可用」——模型页藏掉了未启用模型，新增模型也不会进 enabledModels
+
+- 现象：`~/.omp/agent/models.yml` 里已有 `laptop/deepseek-v4.1-flash-1214`，渠道页/上游差异也能看到它，但 DSH `tianque-omp` 选择器没有它，OMP TUI 也找不到、选不了。
+- 根因：OMP 19.8 的 `get_available_models` / TUI 选择器 / `set_model` 都按 `config.yml` 的 `enabledModels` 白名单过滤；桥接的 OMP 控制台「模型」页只拿 `get_available_models` 当列表，于是白名单外的模型在控制台也不可见，根本没有地方可以勾选启用。渠道页新增模型只写 `models.yml`，不会写 `enabledModels`。
+- 修复：
+  - 模型页改为 `models.yml` 目录与 OMP 可用模型的并集（`mergeConsoleModels`）：已配置未启用的模型现在会显示为「已停用」，可直接点状态胶囊启用。
+  - 纠正 `enabledModels` 语义：空数组在 OMP 里表示「不做白名单过滤 = 全部启用」，界面按真实启用状态显示；首次停用单个模型会把「全部」展开成显式白名单，并阻止把最后一个启用模型停掉（否则空数组会反转成全部启用）。
+  - 控制台 `addModel` 成功后自动把 `provider/model` 追加进 `enabledModels`（仅当白名单非空）；`enabledModels` 写入、渠道字段修改、模型增删后立即 `BackendRegistry.invalidateModels('omp')` 重新发现并 `llm/models-updated`，不再等 10 分钟 TTL。
+  - OMP 模型缓存指纹并入 `models.yml` / `config.yml` mtime，外部（TUI、`omp config`）改配置后下次读取即失效。
+  - 控制台保存 enabledModels / 添加模型后重拉配置、可用模型与 provider 三份状态；相关请求超时放宽到 60s，容纳 `omp config` 子进程与 OMP 模型发现。
+
+### 修复：OMP 模型缓存落盘并发冲突会遗留大量 `.models.tmp`
+
+- 现象：`~/.dsh/tianque-backend-bridge/` 里积压数百个 `.<uuid>.models.tmp`（约 29MB）；模型目录快速刷新时 `rename` 偶尔失败、不通知宿主。
+- 根因：多后端并发发现各自调用同一 `models.json` 的写临时文件 + rename；Windows 上并发替换目标文件会 EPERM/EBUSY，失败分支不清理临时文件，而且落盘失败还把内存目录更新与 `onModelsUpdated` 一起跳过。
+- 修复：同一实例内串行落盘、快照在执行时取；rename 对 EPERM/EBUSY 小退避重试；失败清理自己的临时文件；内存目录与通知先于落盘并相互独立；启动时清理超过 5 分钟的旧 uuid 临时文件。
+
+### 修复：DSH Goal 与 Computer Use 无法经宿主工具透传给外部后端
+
+- 现象：DSH 请求的 tools 里有 `get_goal` / `create_goal` / `update_goal` / `cua_run_code`（最近桥接会话的 `request/header` 实测 50 个工具里包含它们），但桥接默认 allow 只有 `skill/read/grep/glob`，模型从来收不到这些工具。
+- 根因（Goal）：`extractPrompt` 只认 `source.kind === 'user'`；`dsh-goal-round-driver` 的自动续跑提示是 `source.kind === 'goal'` 的 user 消息，被整条跳过并报 empty user prompt，goal 第一轮续跑就断。
+- 根因（工具说明）：Goal 生命周期规则在 DSH 系统提示词的 `tool:goal` section，CUA 的 `cua` API 用法在 `computer-use:dsh-cua` section；外部后端有自己的 system prompt，看不到这两段，只给 schema 的话模型不会用（`cua_run_code` 描述里没有 `cua.getApp` 等方法）。
+- 根因（Computer Use 图片）：CUA 截图在 DSH 工具结果里是 `ImageBlock`（attachment 引用），桥接 `executeTool` 只保留 text，图片被丢弃；用户消息里的图片块同样因为只认内联 `data/base64` 而读不到。OMP 模型 `input` 模态没有映射给 DSH，CUA 截图准入还会抛 `MODEL_DOES_NOT_SUPPORT_IMAGES`。
+- 修复：
+  - 默认允许的工具新增 `get_goal`、`create_goal`、`update_goal`、`cua_run_code`、`cua`（执行仍走 DSH `tools.resolve/execute`，权限、审批与 CUA 应用授权仍由 DSH 负责）。
+  - `extractPrompt` 接受 `source.kind === 'goal'` 的续跑提示。
+  - `DshToolBridge.refreshGuidance` 通过 `systemPrompt.assemble({ scope: agent })` 只读提取 `tool:goal` / `computer-use:dsh-cua` section，附在对应宿主工具描述后（OMP host tools 与 ACP MCP `tools/list` 共用）；取不到说明时只记 debug，不影响工具本身。
+  - 宿主工具结果支持 `{type:'image', data, mimeType}`：带 attachmentId 的 DSH 图片通过 attachment store `readImage` 读字节并转 base64；读图失败降级为文本说明；用户消息/插话里的图片引用同样解析后传给后端。
+  - OMP `get_available_models` 的 `input` 映射为 `BackendModel.inputModalities`，`BackendAdapter.listModels/resolveModel` 透传给 DSH；OMP 声明支持 image 的模型现在能通过 CUA 截图准入。
+- 新增测试：`test/omp-console.test.mjs`、`test/console-models.test.mjs`、`test/model-cache.test.mjs`、`test/goal-cua-forwarding.test.mjs`，并补 `test/omp-config.test.mjs`（写入后缓存同步）、`test/omp-integration.test.mjs`（input 模态映射）。
+
 ### 描述：功能描述重写，随下一版本发布
 
 - package.json 的 description、README 中英文首段统一重写：突出「每会话固定后端 + DSH 原生界面 + 模型/思考档位/Plan/权限两侧互通 + 会话导入与配置控制台」。
