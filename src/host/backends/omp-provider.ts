@@ -56,6 +56,12 @@ export function deltaUsage(
   return delta
 }
 
+/** 差值是否含有真实用量：全零差值（如中止时尚无输出）不上报，避免空 usage 污染统计。 */
+function hasUsage(usage: BackendUsage): boolean {
+  return usage.inputTokens !== 0 || usage.outputTokens !== 0
+    || (usage.cacheReadTokens ?? 0) !== 0 || (usage.cacheWriteTokens ?? 0) !== 0
+}
+
 export interface OmpBackendProviderOptions {
   command?: string
   extraArgs?: string[]
@@ -231,15 +237,35 @@ export class OmpBackendProvider implements BackendProvider {
   async *prompt(input: BackendPrompt): AsyncIterable<BackendEvent> {
     const client = this.client
     if (client === undefined || this.session === undefined) throw new Error('OMP session is not open')
-    const before = await client.getUsage().catch(() => undefined)
-    yield* client.prompt(input.text, input.images ?? [], input.signal, this.session.id)
-    // 本轮可能被插件卸载中断，客户端已关闭；后面只做尽力而为的用量补充。
-    // 先报上下文占用：adapter 用它校正「聚合型 usage」，顺序反了只能用上一轮的值。
-    const context = await client.getContextUsage().catch(() => undefined)
-    if (context !== undefined) yield { type: 'context', usage: context }
-    const after = await client.getUsage().catch(() => undefined)
-    const usage = deltaUsage(before, after)
-    if (usage !== undefined) yield { type: 'usage', usage }
+    let baseline = await client.getUsage().catch(() => undefined)
+    try {
+      for await (const event of client.prompt(input.text, input.images ?? [], input.signal, this.session.id)) {
+        yield event
+        // OMP 执行完一个内部工具后会发起下一次 LLM 请求：以工具结果为边界切片用量，
+        // 让每段差值≈单次请求的规模。DSH 的上下文压力锚点取最后一条消息的 usage，
+        // 切片后不再拿到整轮聚合值（含反复缓存读），压力比例与底部分解一致。
+        if (event.type === 'tool-result') {
+          const after = await client.getUsage().catch(() => undefined)
+          if (after !== undefined) {
+            const usage = deltaUsage(baseline, after)
+            baseline = after
+            if (usage !== undefined && hasUsage(usage)) yield { type: 'usage', usage }
+          }
+        }
+      }
+    } finally {
+      // 本轮可能被用户取消或插件卸载中断，客户端可能已关闭；后面只做尽力而为的用量补充。
+      // 先报上下文占用：adapter 用它校正「聚合型 usage」，顺序反了只能用上一轮的值。
+      const context = await client.getContextUsage().catch(() => undefined)
+      if (context !== undefined) yield { type: 'context', usage: context }
+      const after = await client.getUsage().catch(() => undefined)
+      if (after !== undefined) {
+        const usage = deltaUsage(baseline, after)
+        baseline = after
+        // 尾段差值覆盖中止场景：被取消的轮次也能留下最后一段真实用量。
+        if (usage !== undefined && hasUsage(usage)) yield { type: 'usage', usage }
+      }
+    }
   }
 
   /**
