@@ -1,5 +1,6 @@
 import type { ContentBlock, FinishReason, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { BackendEvent, BackendEventFailure, BackendUsage } from './types.js'
+import { linkifyFilePaths } from './linkify.js'
 
 export class BackendStreamTranslator {
   private index = 0
@@ -43,8 +44,12 @@ export class BackendStreamTranslator {
 
   private closeCurrent(): StreamChunk[] {
     if (this.current === undefined) return []
+    // block-end 是权威文本：客户端在 block-end 用它整体替换流式累积的块，
+    // 宿主 assembler 也按它持久化消息。在这里把正文里的绝对文件路径改写成
+    // DSH 原生可点击链接（[路径](</路径>)），最终消息与会话历史都会带上链接。
+    // 只处理 text 块；reasoning 块保持原样。
     const block: ContentBlock = this.current.type === 'text'
-      ? { type: 'text', text: this.current.text }
+      ? { type: 'text', text: linkifyFilePaths(this.current.text) }
       : { type: 'reasoning', text: this.current.text }
     const chunks: StreamChunk[] = [{ type: 'block-end', index: this.current.index, block }]
     this.current = undefined
