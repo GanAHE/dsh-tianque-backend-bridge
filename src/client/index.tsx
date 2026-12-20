@@ -921,7 +921,7 @@ function ConfirmDialog({ state, busy, onBusy, onClose }: { state: ConfirmState; 
   )
 }
 
-function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencode'; control: ControlPanel; onVersion?: (version: string | undefined) => void }) {
+function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencode'; control: ControlPanel; onVersion?: (version: string | undefined, updateAvailable?: boolean) => void }) {
   const [info, setInfo] = useState<ControlStatus['backends'][string]>()
   const [loading, setLoading] = useState(false)
   const [output, setOutput] = useState('')
@@ -972,7 +972,7 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
 
   useEffect(() => { void check() }, [check])
   useEffect(() => { void loadOmpOptions() }, [loadOmpOptions])
-  useEffect(() => { onVersion?.(info?.version) }, [info, onVersion])
+  useEffect(() => { onVersion?.(info?.version, info?.updateAvailable) }, [info, onVersion])
 
   const update = useCallback(async () => {
     setLoading(true)
@@ -1632,7 +1632,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
   sessions?: SessionsService
   modelDirectories?: ModelDirectoryResolver
   onConfirm: (state: ConfirmState) => void
-  onVersion?: (version: string | undefined) => void
+  onVersion?: (version: string | undefined, updateAvailable?: boolean) => void
   onStats?: (count: number, groups: number) => void
 }) {
   const isOmp = backend === 'omp'
@@ -1719,12 +1719,12 @@ export function ConfigSection({ panel, control, services }: {
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [conflicts, setConflicts] = useState<string[]>([])
   const [exporting, setExporting] = useState(false)
-  const [stats, setStats] = useState<{ sessions?: number; groups?: number; version?: string }>({})
+  const [stats, setStats] = useState<{ sessions?: number; groups?: number; version?: string; updateAvailable?: boolean }>({})
   const onStats = useCallback((count: number, groups: number) => {
     setStats(previous => ({ ...previous, sessions: count, groups }))
   }, [])
-  const onVersion = useCallback((version: string | undefined) => {
-    setStats(previous => ({ ...previous, version }))
+  const onVersion = useCallback((version: string | undefined, updateAvailable?: boolean) => {
+    setStats(previous => ({ ...previous, version, updateAvailable }))
   }, [])
 
   useEffect(() => {
@@ -1868,7 +1868,12 @@ export function ConfigSection({ panel, control, services }: {
               <span style={statDotStyle(BACKEND_STYLES[tab === 'opencode' ? 'opencode' : 'omp'].accent)} />
               {stats.version ?? '—'}
             </b>
-            <span style={statLabelStyle}>{BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本</span>
+            <span style={statLabelStyle}>
+              {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本
+              {stats.updateAvailable === true ? (
+                <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11, fontWeight: 600, marginLeft: 6 }}>有新版本</span>
+              ) : null}
+            </span>
           </div>
         </div>
       </section>
