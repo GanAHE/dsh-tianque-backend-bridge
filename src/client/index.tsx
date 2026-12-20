@@ -1886,7 +1886,7 @@ export function ConfigSection({ panel, control, services }: {
 
       <div
         role="tablist"
-        aria-label="后端配置"
+        aria-label="Agent后端配置"
         onKeyDown={event => {
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
           event.preventDefault()
@@ -2079,7 +2079,7 @@ export function apply(ctx: Context): void {
     name: 'settings.section',
     id: 'tianque-backend-bridge',
     order: 50,
-    label: () => '后端配置',
+    label: () => 'Agent后端配置',
     inject: () => ({ panel, control, services }),
   }, ConfigSection))
 
