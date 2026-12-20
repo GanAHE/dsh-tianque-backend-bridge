@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -13,7 +13,8 @@ import type { BackendId } from './shared/routes.js'
 import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
 import { ControlService } from './host/control.js'
 import { OmpConfigService } from './host/omp-config.js'
-import { OmpModelsService } from './host/omp-models.js'
+import { defaultModelsPath, OmpModelsService } from './host/omp-models.js'
+import { OmpConsoleService } from './host/omp-console.js'
 import { OmpMemoryService } from './host/omp-memory.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
@@ -21,9 +22,20 @@ import { BackendSessionCatalog } from './host/session-catalog.js'
 import { buildDiagnostics, readDebugLogTail, recordEvent } from './host/diagnostics.js'
 import { serviceOf } from './host/service-access.js'
 import { sweepStaleExtensions } from './host/tools/dsh-tool-bridge.js'
+import type { ControlOmpConfigArgs, ControlOmpProvidersArgs } from './shared/control.js'
 
 export const name = 'tianque-backend-bridge'
 export const inject = ['llm', 'agents'] as const
+
+/** 文件 mtime（毫秒）；不存在或不可读时回退 0，仅用于模型缓存指纹。 */
+function mtimeOf(path: string | undefined): number {
+  if (path === undefined || path === '') return 0
+  try {
+    return statSync(path).mtimeMs
+  } catch {
+    return 0
+  }
+}
 
 export interface UpdateMapping {
   manager: 'npm' | 'bun'
@@ -236,7 +248,18 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       id: 'omp',
       cacheKey: () => {
         const options = current().omp
-        return JSON.stringify([options.command, options.cwd, options.overlayPath])
+        // OMP 的可用模型由 models.yml + config.yml 的 enabledModels 共同决定；
+        // 把它们的 mtime 并入缓存指纹，外部（TUI / omp config）改配置后下次读取即失效。
+        const modelsPath = defaultModelsPath()
+        const configPath = join(dirname(modelsPath), 'config.yml')
+        return JSON.stringify([
+          options.command,
+          options.cwd,
+          options.overlayPath,
+          mtimeOf(modelsPath),
+          mtimeOf(configPath),
+          mtimeOf(options.overlayPath),
+        ])
       },
       create: () => {
         const options = current().omp
@@ -328,13 +351,21 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       return sessions.get(id) !== undefined
     },
   })
-  const ompConfig = new OmpConfigService({ command: () => current().omp.command })
-  const ompProviders = new OmpModelsService()
+  const ompConfigService = new OmpConfigService({ command: () => current().omp.command })
+  const ompProvidersService = new OmpModelsService()
+  const ompConsole = new OmpConsoleService({
+    config: ompConfigService,
+    providers: ompProvidersService,
+    // 控制台改了 models.yml / enabledModels 后，DSH 的模型选择器不能继续吃旧缓存。
+    refreshModels: async () => { await registry.invalidateModels('omp') },
+  })
+  const ompConfig = { handle: (args: ControlOmpConfigArgs) => ompConsole.handleConfig(args) }
+  const ompProviders = { handle: (args: ControlOmpProvidersArgs) => ompConsole.handleProviders(args) }
   // 记忆存储：显式路径优先取 mnemopi.dbPath 配置，缺省回退候选路径探测。
   const ompMemory = new OmpMemoryService({
     dbPath: async () => {
       try {
-        const result = await ompConfig.handle({ op: 'list' })
+        const result = await ompConfigService.handle({ op: 'list' })
         const value = result.entries?.['mnemopi.dbPath']?.value
         return typeof value === 'string' ? value : undefined
       } catch {

@@ -72,6 +72,24 @@ test('set() on a secret key does not echo the value back', async () => {
   assert.equal('value' in result, false)
 })
 
+test('set() keeps the list cache in sync without spawning another list', async () => {
+  const stub = stubRun()
+  const service = new OmpConfigService({ command: () => 'omp', run: stub.run })
+  await service.handle({ op: 'list' })
+  assert.equal(stub.listCalls(), 1)
+
+  await service.handle({ op: 'set', key: 'enabledModels', value: ['a/b', 'c/d'] })
+  const listed = await service.handle({ op: 'list' })
+  assert.deepEqual(listed.entries.enabledModels.value, ['a/b', 'c/d'])
+  assert.equal(stub.listCalls(), 1, 'the write updates the cached entry instead of invalidating it')
+
+  await service.handle({ op: 'set', key: 'auth.broker.token', value: 'test-token-new' })
+  const afterSecret = await service.handle({ op: 'list' })
+  assert.equal(afterSecret.entries['auth.broker.token'].redacted, true)
+  assert.equal('value' in afterSecret.entries['auth.broker.token'], false)
+  assert.equal(stub.listCalls(), 1)
+})
+
 test('reset() invokes omp config reset with the key', async () => {
   const stub = stubRun()
   const service = new OmpConfigService({ command: () => 'omp', run: stub.run })

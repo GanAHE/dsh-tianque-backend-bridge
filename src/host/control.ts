@@ -12,12 +12,11 @@ import {
   type ControlOmpConfigResult,
   type ControlOmpModelInfo,
   type ControlOmpProvidersArgs,
+  type ControlOmpProvidersResult,
   type ControlOmpMemoryArgs,
   type ControlStatus,
   type ControlUpdateResult,
 } from '../shared/control.js'
-import type { OmpConfigService } from './omp-config.js'
-import type { OmpModelsService } from './omp-models.js'
 import type { OmpMemoryService } from './omp-memory.js'
 import { BACKEND_LABELS, type BackendId } from '../shared/routes.js'
 import type { BackendSessionStore } from './backend/registry.js'
@@ -31,6 +30,16 @@ export interface ControlBackendEntry {
   command: string
   updateManager?: 'npm' | 'bun'
   updatePackage?: string
+}
+
+/** 控制端点依赖的 OMP 配置面；index.ts 传入带联动刷新的 OmpConsoleService。 */
+export interface OmpConfigControl {
+  handle(args: ControlOmpConfigArgs): Promise<ControlOmpConfigResult>
+}
+
+/** 控制端点依赖的 models.yml 读写面；index.ts 传入带联动启用的 OmpConsoleService。 */
+export interface OmpProvidersControl {
+  handle(args: ControlOmpProvidersArgs): Promise<ControlOmpProvidersResult>
 }
 
 export interface ControlServiceOptions {
@@ -48,11 +57,11 @@ export interface ControlServiceOptions {
   /** 导出诊断包（用户问题定位）。 */
   diagnostics: () => Promise<ControlDiagnosticsResult>
   /** OMP 配置读写（列表 / 写入 / 重置）。 */
-  ompConfig: OmpConfigService
+  ompConfig: OmpConfigControl
   /** OMP 可用模型清单（供模型/角色配置 UI 用；缺省为空）。 */
   ompModels?: () => Promise<ControlOmpModelInfo[]>
   /** OMP models.yml provider 目录读写。 */
-  ompProviders: OmpModelsService
+  ompProviders: OmpProvidersControl
   /** OMP 记忆存储查看/删除（mnemopi SQLite）。 */
   ompMemory: OmpMemoryService
   /**

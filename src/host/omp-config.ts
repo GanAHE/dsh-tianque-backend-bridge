@@ -158,7 +158,16 @@ export class OmpConfigService {
         if (serialized === undefined) throw new Error(`配置 ${key} 的值不能为空`)
         const result = await this.run(['set', key, serialized], WRITE_TIMEOUT_MS)
         if (!result.ok) throw new Error(`写入 OMP 配置 ${key} 失败：${result.output.split(/\r?\n/)[0] || '未知错误'}`)
-        this.cached = undefined
+        // 成功写入后同步更新内存缓存（而不是丢掉）：控制台连续添加多个模型时，
+        // 下一次启用读 enabledModels 不必再起一个 `omp config list` 子进程。
+        if (this.cached !== undefined) {
+          const previous = this.cached.entries[key]
+          const entry: ControlOmpConfigEntry = SECRET_KEY.test(key)
+            ? { ...(previous ?? {}), redacted: true }
+            : { ...(previous ?? {}), value: args.value }
+          if (entry.redacted === true) delete entry.value
+          this.cached = { at: this.now(), entries: { ...this.cached.entries, [key]: entry } }
+        }
         return {
           op: 'set',
           key,

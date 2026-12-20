@@ -8,6 +8,7 @@ import type {
   ControlOmpProvidersResult,
   ControlOmpUpstreamProvider,
 } from '../shared/control.js'
+import { mergeConsoleModels } from '../shared/console-models.js'
 import { AccentBar, ControlPanel, formatCtx, PAL, Segmented, StatusPill } from './omp-ui.js'
 import { AdvancedTab, BackendTab, CapabilityTab, RolesTab, SaveBar } from './omp-tabs.js'
 
@@ -281,6 +282,7 @@ function ModelsTab(props: {
     return true
   }), [models, channel, needle])
 
+  const allModelIds = useMemo(() => models.map(model => model.id), [models])
   const enabledSet = useMemo(() => new Set(enabledDraft), [enabledDraft])
   const dirty = !sameSet(enabledDraft, enabledModels)
 
@@ -292,12 +294,21 @@ function ModelsTab(props: {
   }, [someSelected, allSelected])
 
   const toggleEnabled = (modelId: string): void => {
-    setEnabledDraft(prev => prev.includes(modelId) ? prev.filter(id => id !== modelId) : [...prev, modelId])
+    setEnabledDraft(prev => {
+      // OMP 语义：enabledModels 为空 = 不做白名单过滤 = 全部模型可用。
+      // 因而首次停用某个模型时必须把「全部」展开成显式白名单，不能从空数组开始追加。
+      const base = prev.length === 0 ? allModelIds : prev
+      if (!base.includes(modelId)) return [...base, modelId]
+      // 不含任何条目的白名单反而会启用全部；至少留一个，避免「停用最后一个」变成「全部启用」。
+      if (base.length <= 1) return prev
+      return base.filter(id => id !== modelId)
+    })
   }
   const bulkSet = (enable: boolean): void => {
     setEnabledDraft(prev => {
-      const next = new Set(prev)
+      const next = new Set(prev.length === 0 ? allModelIds : prev)
       for (const id of selected) { if (enable) next.add(id); else next.delete(id) }
+      if (next.size === 0) return prev
       return [...next]
     })
   }
@@ -325,6 +336,7 @@ function ModelsTab(props: {
 
   return (
     <div>
+      <p style={hintStyle}>「已启用」表示模型会出现在 OMP TUI 与 DSH 的模型选择器里。白名单为空时 OMP 默认启用全部模型；停用任一模型会写成显式白名单。在「渠道」或下方添加模型会自动启用。</p>
       {/* 工具条 */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
         <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索模型" style={{ ...inputStyle, width: 180 }} />
@@ -399,7 +411,7 @@ function ModelsTab(props: {
                   onSelect={() => toggleSelect(model.id)}
                   expanded={expanded}
                   onToggleExpand={() => setExpandedId(expanded ? null : model.id)}
-                  enabled={enabledSet.has(model.id)}
+                  enabled={enabledDraft.length === 0 || enabledSet.has(model.id)}
                   onToggleEnabled={() => toggleEnabled(model.id)}
                   busy={busy}
                   providerCall={providerCall}
@@ -510,8 +522,9 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
   const [tab, setTab] = useState<ConsoleTab>('models')
   const [diffOpen, setDiffOpen] = useState(false)
 
-  const load = useCallback(async (): Promise<void> => {
-    setLoading(true); setError('')
+  const load = useCallback(async (silent = false): Promise<void> => {
+    if (!silent) setLoading(true)
+    setError('')
     try {
       const [configResult, modelResult, providerResult] = await Promise.all([
         control.request<ControlOmpConfigResult>('ompConfig', { ompConfig: { op: 'list' } }, 30_000),
@@ -524,7 +537,7 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [control])
 
@@ -533,29 +546,35 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
   const setConfig = useCallback(async (key: string, value: unknown): Promise<boolean> => {
     setBusy(true); setError(''); setNotice('')
     try {
-      await control.request('ompConfig', { ompConfig: { op: 'set', key, value } }, 30_000)
+      // enabledModels 写入后宿主还要重新发现 OMP 可用模型（最多一个 15s 发现超时）。
+      await control.request('ompConfig', { ompConfig: { op: 'set', key, value } }, key === 'enabledModels' ? 60_000 : 30_000)
       setEntries(prev => ({ ...prev, [key]: { ...prev[key], value } }))
+      // enabledModels 影响可用模型清单（DSH 的 tianque-omp 选择器也吃这份目录），
+      // 宿主已强制刷新；这里同步重拉模型与配置，避免页面仍按旧白名单渲染。
+      if (key === 'enabledModels') await load(true)
       setNotice(`已保存 ${key}`)
       return true
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
       return false
     } finally { setBusy(false) }
-  }, [control])
+  }, [control, load])
 
   const providerCall = useCallback(async (args: ControlOmpProvidersArgs): Promise<boolean> => {
     setBusy(true); setError(''); setNotice('')
     try {
-      await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: args }, 30_000)
-      const refreshed = await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: { op: 'list' } }, 30_000)
-      setProviders(refreshed.providers ?? [])
+      // addModel 会连带写 enabledModels 并重新发现 OMP 模型目录，给足超时。
+      await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: args }, 60_000)
+      // 宿主在 addModel 时会自动把模型加进 enabledModels 并刷新可用目录；
+      // 重拉配置 + 模型 + provider，三个视图一起对齐。
+      await load(true)
       setNotice('已保存 models.yml')
       return true
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
       return false
     } finally { setBusy(false) }
-  }, [control])
+  }, [control, load])
 
   const fetchUpstream = useCallback(async (providerId?: string): Promise<void> => {
     setBusy(true); setError(''); setNotice('')
@@ -578,25 +597,27 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
     try {
       for (const pair of applyNew) {
         const [providerId, modelId] = pair.split('\u0000')
-        await control.request('ompProviders', { ompProviders: { op: 'addModel', providerId, model: { id: modelId } } }, 30_000)
+        await control.request('ompProviders', { ompProviders: { op: 'addModel', providerId, model: { id: modelId } } }, 60_000)
       }
       for (const pair of removeMissing) {
         const [providerId, modelId] = pair.split('\u0000')
-        await control.request('ompProviders', { ompProviders: { op: 'removeModel', providerId, modelId } }, 30_000)
+        await control.request('ompProviders', { ompProviders: { op: 'removeModel', providerId, modelId } }, 60_000)
       }
-      const refreshed = await control.request<ControlOmpProvidersResult>('ompProviders', { ompProviders: { op: 'list' } }, 30_000)
-      setProviders(refreshed.providers ?? [])
+      await load(true)
       setDiffOpen(false)
       setNotice(`已应用 ${applyNew.length + removeMissing.length} 项变更`)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally { setBusy(false) }
-  }, [control])
+  }, [control, load])
 
   const enabledModels = useMemo(() => {
     const raw = entries.enabledModels?.value
     return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : []
   }, [entries])
+  // 模型页必须展示 models.yml 里已配置但未启用的模型：OMP 的 get_available_models
+  // 被 enabledModels 白名单过滤过，只拿它会把这类模型整批藏掉，用户无从启用。
+  const consoleModels = useMemo(() => mergeConsoleModels(models, providers), [models, providers])
   const modelRoles = useMemo<Record<string, string>>(() => {
     const raw = entries.modelRoles?.value
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, string>
@@ -630,7 +651,7 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
           : tab === 'models'
             ? (
               <ModelsTab
-                models={models}
+                models={consoleModels}
                 providers={providers}
                 enabledModels={enabledModels}
                 setConfig={setConfig}
