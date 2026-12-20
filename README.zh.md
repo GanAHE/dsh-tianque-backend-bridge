@@ -1,12 +1,6 @@
 # dsh-tianque-backend-bridge
 
-让 DeepSeek Harness 在新建会话时选择固定后端：
-
-- `DSH Native`
-- `OMP`（`omp --mode rpc-ui`）
-- `OpenCode`（`opencode acp`）
-
-插件保留 DSH 原生会话 UI、模型选择器、权限入口和底部统计，只增加后端适配层与配置页。
+为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），之后界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计。模型、思考档位、Plan 模式与权限请求在两侧互通；另提供后端会话导入、后端版本与更新检查、独立配置控制台，只增加适配层，不改 DSH 原生交互。
 
 ## 状态
 

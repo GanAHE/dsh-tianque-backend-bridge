@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+### 描述：功能描述重写，随下一版本发布
+
+- package.json 的 description、README 中英文首段统一重写：突出「每会话固定后端 + DSH 原生界面 + 模型/思考档位/Plan/权限两侧互通 + 会话导入与配置控制台」。
+- 新增 `locale/en.json`、`locale/zh.json` 声明 `meta.title` 与 `meta.description`，插件页描述不再回落到英文 package 字段。
+- 市场与 README 新增三张展示图（模型页、角色页、会话输入框统计），工程路径与会话 id 已打码；market.json、screenshots.json 同步登记。
+
 ### 清理：测试桩里的真实内网地址与形似真 key 的样例值
 
 - models.yml 的测试样例里用了真实的私有域名与内网网关地址，样例 key 也形似真凭据。

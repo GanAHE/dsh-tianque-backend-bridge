@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Backend Bridge",
+    "description": "Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP) while keeping the native DSH UI; models, thinking effort, plan mode and permission requests stay in sync on both sides."
+  }
+}

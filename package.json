@@ -1,7 +1,7 @@
 {
   "name": "dsh-tianque-backend-bridge",
   "version": "0.0.11",
-  "description": "Bridge DeepSeek Harness sessions to fixed external backends such as Oh My Pi and OpenCode while keeping the native DSH UI.",
+  "description": "Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP) while keeping the native DSH UI; models, thinking effort, plan mode and permission requests stay in sync on both sides.",
   "license": "MIT",
   "author": "GanAHE",
   "repository": {
@@ -31,10 +31,12 @@
     "./client": {
       "default": "./lib/client.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
+    "locale",
     "cordis.patch.yml",
     "CHANGELOG.md",
     "README.md",

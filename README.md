@@ -6,7 +6,15 @@
 
 ## 中文
 
-让 DeepSeek Harness 在新建会话时选择固定后端：`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），同时保留 DSH 原生的会话界面、模型选择器、权限入口和底部统计。
+为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计；模型、思考档位、Plan 模式与权限请求在两侧互通，并支持后端会话导入、后端版本与更新检查及独立配置控制台。
+
+![插件设置 · OMP 后端：可执行文件、工作目录、版本与更新、后端会话导入](dsh-market/screenshots/settings-omp.jpg)
+
+![插件设置 · 模型：模型列表、上下文与启用状态；版本与更新](dsh-market/screenshots/settings-models.png)
+
+![插件设置 · 角色：默认与推理角色的模型和思考档位；后端会话列表](dsh-market/screenshots/settings-roles.png)
+
+![会话输入框：后端徽标、模型选择与底部统计（轮次/步数、token、缓存命中、上下文占用）](dsh-market/screenshots/composer-stats.png)
 
 - 每个会话绑定一个后端，首次回复后固定，避免中途串台。
 - 配置页可查看后端版本、检查更新，并管理 OMP / OpenCode 的会话。
@@ -38,7 +46,15 @@ dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.10.tgz
 
 ## English
 
-Lets DeepSeek Harness bind a new session to a fixed backend — `DSH Native`, `OMP` (`omp --mode rpc-ui`) or `OpenCode` (`opencode acp`) — while keeping the native DSH conversation UI, model picker, permission prompts and status bar.
+Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP): pick a fixed backend per session — `DSH Native`, `OMP` (`omp --mode rpc-ui`) or `OpenCode` (`opencode acp`) — while keeping the native DSH conversation UI, model picker, permission prompts and status bar; models, thinking effort, plan mode and permission requests stay in sync on both sides, with backend session import, version and update checks, and a dedicated settings console.
+
+![Plugin settings · OMP backend: executable, working directory, version and updates, backend session import](dsh-market/screenshots/settings-omp.jpg)
+
+![Plugin settings · Models: model list, context and enabled status; version and updates](dsh-market/screenshots/settings-models.png)
+
+![Plugin settings · Roles: default and reasoning role models with thinking tiers; backend session list](dsh-market/screenshots/settings-roles.png)
+
+![Session composer: backend badge, model picker and bottom stats (rounds/steps, tokens, cache hit, context)](dsh-market/screenshots/composer-stats.png)
 
 - Each session is bound to one backend and stays there after its first assistant reply.
 - The settings page shows backend versions, checks for updates and manages OMP / OpenCode sessions.
@@ -78,4 +94,3 @@ See [README.zh.md](README.zh.md) for detailed Chinese install and troubleshootin
 ## License
 
 MIT
-

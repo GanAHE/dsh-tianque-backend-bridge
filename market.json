@@ -4,6 +4,18 @@
     {
       "url": "dsh-market/screenshots/settings-omp.jpg",
       "caption": "插件设置 · OMP 后端：可执行文件、工作目录、版本与更新、后端会话导入"
+    },
+    {
+      "url": "dsh-market/screenshots/settings-models.png",
+      "caption": "插件设置 · 模型：模型列表、上下文与启用状态；版本与更新"
+    },
+    {
+      "url": "dsh-market/screenshots/settings-roles.png",
+      "caption": "插件设置 · 角色：默认与推理角色的模型和思考档位；后端会话列表"
+    },
+    {
+      "url": "dsh-market/screenshots/composer-stats.png",
+      "caption": "会话输入框：后端徽标、模型选择与底部统计（轮次/步数、token、缓存命中、上下文占用）"
     }
   ]
 }
