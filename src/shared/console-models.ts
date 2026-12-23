@@ -27,6 +27,10 @@ export function mergeConsoleModels(
           provider: provider.id,
           ...(model.name === undefined || model.name === '' ? {} : { name: model.name }),
           ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+          ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
+          ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+          ...(model.input === undefined ? {} : { input: model.input }),
+          ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
         })
         continue
       }
@@ -35,6 +39,10 @@ export function mergeConsoleModels(
         provider: existing.provider ?? provider.id,
         ...(model.name === undefined || model.name === '' ? {} : { name: model.name }),
         ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+        ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
+        ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+        ...(model.input === undefined ? {} : { input: model.input }),
+        ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
       })
     }
   }

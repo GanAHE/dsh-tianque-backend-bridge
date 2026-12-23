@@ -41,3 +41,34 @@ test('no duplicate ids even if available and configured lists overlap', () => {
   const providers = [{ id: 'p', hasApiKey: true, models: [{ id: 'a' }, { id: 'a' }] }]
   assert.deepEqual(mergeConsoleModels(available, providers).map(model => model.id), ['p/a'])
 })
+
+test('models.yml thinking levels, output cap and modalities reach the console model rows', () => {
+  const merged = mergeConsoleModels(
+    [{ id: 'laptop/qwen4-max', name: 'Qwen4 Max', provider: 'laptop', contextWindow: 1000000, efforts: ['low', 'high'] }],
+    [{
+      id: 'laptop',
+      hasApiKey: true,
+      models: [{
+        id: 'qwen4-max',
+        name: 'Qwen4 Max (yml)',
+        contextWindow: 1048576,
+        maxTokens: 65536,
+        reasoning: true,
+        input: ['text', 'image'],
+        thinking: { mode: 'effort', levels: ['low', 'medium', 'xhigh'], defaultLevel: 'medium' },
+      }],
+    }],
+  )
+  assert.equal(merged.length, 1)
+  assert.deepEqual(merged[0], {
+    id: 'laptop/qwen4-max',
+    name: 'Qwen4 Max (yml)',
+    provider: 'laptop',
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    reasoning: true,
+    input: ['text', 'image'],
+    thinking: { mode: 'effort', levels: ['low', 'medium', 'xhigh'], defaultLevel: 'medium' },
+    efforts: ['low', 'high'],
+  })
+})

@@ -6,6 +6,11 @@ const LIST_JSON = {
   enabledModels: { value: ['a/b'], type: 'array', description: '' },
   'compaction.thresholdPercent': { value: 70, type: 'number', description: 'Percent threshold' },
   'auth.broker.token': { value: 'test-token-value', type: 'string', description: '' },
+  'secrets.enabled': { value: 'auto', type: 'enum', description: '' },
+  'share.redactSecrets': { value: true, type: 'boolean', description: '' },
+  'composer.tokenRate': { value: true, type: 'boolean', description: '' },
+  'compaction.keepRecentTokens': { value: 12000, type: 'number', description: '' },
+  'images.urls.credentials': { value: { u: 'p' }, type: 'record', description: '' },
   'set.only.schema': { type: 'string', description: 'no value yet' },
 }
 
@@ -70,6 +75,26 @@ test('set() on a secret key does not echo the value back', async () => {
   const result = await service.handle({ op: 'set', key: 'auth.broker.token', value: 'test-token-new' })
   assert.equal(result.key, 'auth.broker.token')
   assert.equal('value' in result, false)
+})
+
+test('non-credential token/secret settings stay visible and editable', async () => {
+  const stub = stubRun()
+  const service = new OmpConfigService({ command: () => 'omp', run: stub.run })
+  const listed = await service.handle({ op: 'list' })
+  for (const key of ['secrets.enabled', 'share.redactSecrets', 'composer.tokenRate', 'compaction.keepRecentTokens']) {
+    assert.equal(listed.entries[key].redacted, undefined, `${key} is a setting, not a credential`)
+    assert.ok('value' in listed.entries[key])
+  }
+  assert.equal(listed.entries['secrets.enabled'].value, 'auto')
+  assert.equal(listed.entries['compaction.keepRecentTokens'].value, 12000)
+  // 真正可能装凭据的字段仍脱敏。
+  assert.equal(listed.entries['auth.broker.token'].redacted, true)
+  assert.equal(listed.entries['images.urls.credentials'].redacted, true)
+  assert.equal('value' in listed.entries['images.urls.credentials'], false)
+
+  const result = await service.handle({ op: 'set', key: 'secrets.enabled', value: 'on' })
+  assert.equal(result.value, 'on')
+  assert.equal((await service.handle({ op: 'list' })).entries['secrets.enabled'].value, 'on')
 })
 
 test('set() keeps the list cache in sync without spawning another list', async () => {

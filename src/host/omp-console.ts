@@ -64,7 +64,7 @@ export class OmpConsoleService {
   }
 
   async handleProviders(args: ControlOmpProvidersArgs): Promise<ControlOmpProvidersResult> {
-    const mutating = args.op === 'setField' || args.op === 'addModel' || args.op === 'removeModel'
+    const mutating = args.op === 'setField' || args.op === 'addModel' || args.op === 'updateModel' || args.op === 'removeModel'
     if (!mutating) return await this.options.providers.handle(args)
     return await this.serial(async () => {
       const result = await this.options.providers.handle(args)

@@ -7,8 +7,18 @@ import type {
 
 /** 配置键：点分段标识符，如 `compaction.thresholdPercent`、`modelRoles`。 */
 const KEY_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/
-/** 值含密钥的键：读取时脱敏，写回时不回显。 */
-const SECRET_KEY = /(token|secret|api[-_]?key|password|passwd|cookie|credential)/i
+/**
+ * 值含密钥的键：读取时脱敏，写回时不回显。
+ *
+ * 只认「以敏感词结尾」的键，避免把 `compaction.keepRecentTokens`、`composer.tokenRate`
+ * 这类 token 计数 / 速率配置当成密钥。非字符串类型（boolean/number/enum）也不是凭据：
+ * `secrets.enabled`、`share.redactSecrets` 是开关，不能在高级页里被脱敏成「已配置」。
+ */
+const SECRET_KEY = /(token|secret|api[-_]?key|password|passwd|cookie|credential)s?$/i
+function isSecretEntry(key: string, type: unknown): boolean {
+  if (!SECRET_KEY.test(key)) return false
+  return type !== 'boolean' && type !== 'number' && type !== 'enum'
+}
 const LIST_TTL_MS = 15_000
 const LIST_TIMEOUT_MS = 25_000
 const WRITE_TIMEOUT_MS = 15_000
@@ -130,7 +140,7 @@ export class OmpConfigService {
       if (typeof item?.type === 'string') entry.type = item.type
       if (typeof item?.description === 'string' && item.description !== '') entry.description = item.description
       if (item?.value !== undefined) {
-        if (SECRET_KEY.test(key)) entry.redacted = true
+        if (isSecretEntry(key, item?.type)) entry.redacted = true
         else entry.value = item.value
       }
       entries[key] = entry
@@ -160,9 +170,10 @@ export class OmpConfigService {
         if (!result.ok) throw new Error(`写入 OMP 配置 ${key} 失败：${result.output.split(/\r?\n/)[0] || '未知错误'}`)
         // 成功写入后同步更新内存缓存（而不是丢掉）：控制台连续添加多个模型时，
         // 下一次启用读 enabledModels 不必再起一个 `omp config list` 子进程。
+        const previous = this.cached?.entries[key]
+        const secret = isSecretEntry(key, previous?.type)
         if (this.cached !== undefined) {
-          const previous = this.cached.entries[key]
-          const entry: ControlOmpConfigEntry = SECRET_KEY.test(key)
+          const entry: ControlOmpConfigEntry = secret
             ? { ...(previous ?? {}), redacted: true }
             : { ...(previous ?? {}), value: args.value }
           if (entry.redacted === true) delete entry.value
@@ -171,7 +182,7 @@ export class OmpConfigService {
         return {
           op: 'set',
           key,
-          ...(SECRET_KEY.test(key) ? {} : { value: args.value }),
+          ...(secret ? {} : { value: args.value }),
           output: result.output,
         }
       })

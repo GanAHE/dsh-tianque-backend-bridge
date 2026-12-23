@@ -9,8 +9,9 @@ import type {
   ControlOmpUpstreamProvider,
 } from '../shared/control.js'
 import { mergeConsoleModels } from '../shared/console-models.js'
-import { AccentBar, ControlPanel, formatCtx, PAL, Segmented, StatusPill } from './omp-ui.js'
+import { AccentBar, BusyLabel, ControlPanel, formatCtx, PAL, Segmented, SPINNER_CSS, StatusPill, Switch } from './omp-ui.js'
 import { AdvancedTab, BackendTab, CapabilityTab, RolesTab, SaveBar } from './omp-tabs.js'
+import { PLUGIN_VERSION } from './version.js'
 
 type ConsoleTab = 'models' | 'roles' | 'capability' | 'advanced' | 'backend'
 
@@ -23,6 +24,9 @@ const TABS: ReadonlyArray<{ value: ConsoleTab; label: string }> = [
 ]
 
 interface Channel { id: string; label: string; count: number }
+
+/** 思考档位候选（与 OMP `thinking.levels` 取值一致）。 */
+const THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
 const inputStyle: CSSProperties = {
   background: PAL.card2, border: `1px solid ${PAL.border}`, borderRadius: 7,
@@ -37,6 +41,7 @@ const primaryBtnStyle: CSSProperties = {
   borderRadius: 7, padding: '5px 14px', fontSize: 12, cursor: 'pointer', fontWeight: 600, whiteSpace: 'nowrap',
 }
 const hintStyle: CSSProperties = { margin: '0 0 10px', fontSize: 11.5, color: PAL.text3, lineHeight: 1.5 }
+const fieldLabelStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: PAL.text3 }
 const thStyle: CSSProperties = {
   position: 'sticky', top: 0, background: PAL.panel, color: PAL.text3, fontSize: 11, fontWeight: 600,
   textAlign: 'left', padding: '8px 10px', borderBottom: `1px solid ${PAL.border2}`, whiteSpace: 'nowrap', zIndex: 1,
@@ -127,16 +132,27 @@ function ChannelFilter(props: {
 // —— 差异审阅弹窗 ——
 interface DiffItem { kind: 'new' | 'missing' | 'match'; providerId: string; modelId: string; keep: boolean }
 
+/** 应用差异时真正写进 models.yml 的模型。 */
+export interface DiffApplyModel {
+  providerId: string
+  modelId: string
+  contextWindow?: number
+  maxTokens?: number
+  input?: string[]
+}
+
 function DiffModal(props: {
   upstream: Record<string, ControlOmpUpstreamProvider>
   providers: ControlOmpProviderInfo[]
   onClose: () => void
-  onApply: (applyNew: string[], removeMissing: string[]) => Promise<void>
+  onApply: (applyNew: DiffApplyModel[], removeMissing: DiffApplyModel[]) => Promise<void>
   busy: boolean
 }): ReactNode {
   const { upstream, providers, onClose, onApply, busy } = props
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   const [keep, setKeep] = useState<Record<string, boolean>>({})
+  const [contextDraft, setContextDraft] = useState<Record<string, string>>({})
+  const [applying, setApplying] = useState(false)
 
   const catalogIds = useMemo(() => {
     const map = new Map<string, Set<string>>()
@@ -167,9 +183,31 @@ function DiffModal(props: {
   }, [upstream, catalogIds])
 
   const key = (item: DiffItem) => `${item.providerId}/${item.modelId}:${item.kind}`
-  const applyNew = newItems.filter(i => checked[key(i)] !== false).map(i => `${i.providerId}\u0000${i.modelId}`)
-  const removeMissing = missingItems.filter(i => keep[key(i)] === false).map(i => `${i.providerId}\u0000${i.modelId}`)
+  const metaKey = (item: DiffItem) => `${item.providerId}/${item.modelId}`
+  const applyNew = newItems.filter(i => checked[key(i)] !== false).map((item): DiffApplyModel => {
+    const meta = upstream[item.providerId]?.meta?.[item.modelId]
+    const raw = contextDraft[metaKey(item)]
+    const typed = raw === undefined || raw.trim() === '' ? undefined : Number(raw)
+    const contextWindow = typed !== undefined && Number.isFinite(typed) && typed > 0 ? typed : meta?.contextWindow
+    return {
+      providerId: item.providerId,
+      modelId: item.modelId,
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(meta?.maxTokens === undefined ? {} : { maxTokens: meta.maxTokens }),
+      ...(meta?.input === undefined ? {} : { input: meta.input }),
+    }
+  })
+  const removeMissing = missingItems.filter(i => keep[key(i)] === false)
+    .map((item): DiffApplyModel => ({ providerId: item.providerId, modelId: item.modelId }))
   const pending = applyNew.length + removeMissing.length
+  const apply = async (): Promise<void> => {
+    setApplying(true)
+    try {
+      await onApply(applyNew, removeMissing)
+    } finally {
+      setApplying(false)
+    }
+  }
 
   const groups: Array<{ label: string; items: DiffItem[] }> = [
     { label: `新增（${newItems.length}）`, items: newItems },
@@ -193,12 +231,26 @@ function DiffModal(props: {
               {group.items.map(item => {
                 const k = key(item)
                 if (item.kind === 'new') {
+                  const meta = upstream[item.providerId]?.meta?.[item.modelId]
+                  const draft = contextDraft[metaKey(item)]
+                  const effective = draft !== undefined ? draft : meta?.contextWindow === undefined ? '' : String(meta.contextWindow)
                   return (
-                    <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderBottom: `1px solid ${PAL.border}`, cursor: 'pointer' }}>
+                    <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderBottom: `1px solid ${PAL.border}`, cursor: 'pointer', flexWrap: 'wrap' }}>
                       <input type="checkbox" checked={checked[k] !== false} onChange={event => setChecked({ ...checked, [k]: event.target.checked })} />
                       <span style={{ fontSize: 12, color: PAL.text }}>{item.modelId}</span>
                       <span style={{ fontSize: 11, color: PAL.text3 }}>{item.providerId}</span>
+                      {meta?.maxTokens === undefined ? null : <span style={{ fontSize: 10.5, color: PAL.text3 }}>输出 {formatCtx(meta.maxTokens)}</span>}
+                      {meta?.input === undefined ? null : <span style={{ fontSize: 10.5, color: PAL.text3 }}>{meta.input.join('/')}</span>}
                       <span style={{ flex: 1 }} />
+                      <input
+                        value={effective}
+                        onChange={event => setContextDraft({ ...contextDraft, [metaKey(item)]: event.target.value })}
+                        onClick={event => event.stopPropagation()}
+                        placeholder={meta?.contextWindow === undefined ? '上下文（上游未提供）' : '上下文'}
+                        inputMode="numeric"
+                        style={{ ...inputStyle, width: 132, fontSize: 11 }}
+                        aria-label={`${item.modelId} 上下文窗口`}
+                      />
                       <span style={{ fontSize: 11, color: PAL.green }}>将添加</span>
                     </label>
                   )
@@ -224,8 +276,8 @@ function DiffModal(props: {
           <span style={{ fontSize: 12, color: PAL.text2 }}>待应用 {pending} 项</span>
           <span style={{ flex: 1 }} />
           <button onClick={onClose} style={ghostBtnStyle}>取消</button>
-          <button disabled={busy || pending === 0} onClick={() => void onApply(applyNew, removeMissing)} style={{ ...primaryBtnStyle, opacity: busy || pending === 0 ? 0.6 : 1 }}>
-            {busy ? '应用中…' : '确认应用'}
+          <button disabled={busy || applying || pending === 0} onClick={() => void apply()} style={{ ...primaryBtnStyle, opacity: busy || applying || pending === 0 ? 0.6 : 1 }}>
+            {applying ? <BusyLabel text="应用中…" color="#FFFFFF" /> : '确认应用'}
           </button>
         </div>
       </div>
@@ -254,6 +306,11 @@ function ModelsTab(props: {
   const [addingOpen, setAddingOpen] = useState(false)
   const [addProvider, setAddProvider] = useState('')
   const [addModelId, setAddModelId] = useState('')
+  // 每个动作各自的进行中状态：获取模型 / 添加 / 保存启用。共享一个 busy 会让
+  // 「删除某个模型」也把「获取模型」按钮转起来，看不出到底在等哪一个。
+  const [fetching, setFetching] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const [savingEnabled, setSavingEnabled] = useState(false)
   const headRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => { setEnabledDraft(enabledModels) }, [enabledModels])
@@ -312,7 +369,14 @@ function ModelsTab(props: {
       return [...next]
     })
   }
-  const saveEnabled = async (): Promise<void> => { await setConfig('enabledModels', enabledDraft) }
+  const saveEnabled = async (): Promise<void> => {
+    setSavingEnabled(true)
+    try {
+      await setConfig('enabledModels', enabledDraft)
+    } finally {
+      setSavingEnabled(false)
+    }
+  }
 
   const toggleSelect = (modelId: string): void => {
     setSelected(prev => { const next = new Set(prev); if (next.has(modelId)) next.delete(modelId); else next.add(modelId); return next })
@@ -322,8 +386,24 @@ function ModelsTab(props: {
 
   const addModel = async (): Promise<void> => {
     if (addProvider === '' || addModelId.trim() === '') return
-    await providerCall({ op: 'addModel', providerId: addProvider, model: { id: addModelId.trim() } })
-    setAddModelId(''); setAddingOpen(false)
+    setAdding(true)
+    try {
+      const ok = await providerCall({ op: 'addModel', providerId: addProvider, model: { id: addModelId.trim() } })
+      if (ok) {
+        setAddModelId(''); setAddingOpen(false)
+      }
+    } finally {
+      setAdding(false)
+    }
+  }
+
+  const runFetch = async (): Promise<void> => {
+    setFetching(true)
+    try {
+      await fetchUpstream()
+    } finally {
+      setFetching(false)
+    }
   }
 
   if (models.length === 0) {
@@ -342,7 +422,9 @@ function ModelsTab(props: {
         <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索模型" style={{ ...inputStyle, width: 180 }} />
         <ChannelFilter channels={channels} value={channel} onChange={setChannel} />
         <span style={{ flex: 1 }} />
-        <button onClick={() => void fetchUpstream()} disabled={busy} style={{ ...ghostBtnStyle, opacity: busy ? 0.6 : 1 }}>获取模型</button>
+        <button onClick={() => void runFetch()} disabled={busy || fetching} style={{ ...ghostBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busy || fetching ? 0.6 : 1 }}>
+          {fetching ? <BusyLabel text="获取中…" /> : '获取模型'}
+        </button>
         <button onClick={() => setAddingOpen(open => !open)} style={ghostBtnStyle}>添加模型</button>
         <button onClick={onGoBackend} style={ghostBtnStyle}>Provider 管理</button>
         <Segmented
@@ -361,7 +443,9 @@ function ModelsTab(props: {
               {providers.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
             </select>
             <input value={addModelId} onChange={event => setAddModelId(event.target.value)} placeholder="模型 id" style={{ ...inputStyle, width: 200 }} />
-            <button onClick={() => void addModel()} disabled={busy || addProvider === '' || addModelId.trim() === ''} style={{ ...primaryBtnStyle, opacity: busy ? 0.6 : 1 }}>添加</button>
+            <button onClick={() => void addModel()} disabled={busy || adding || addProvider === '' || addModelId.trim() === ''} style={{ ...primaryBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busy || adding ? 0.6 : 1 }}>
+              {adding ? <BusyLabel text="添加中…" color="#FFFFFF" /> : '添加'}
+            </button>
             <button onClick={() => setAddingOpen(false)} style={ghostBtnStyle}>取消</button>
           </div>
         )
@@ -390,6 +474,7 @@ function ModelsTab(props: {
               <th style={thStyle}>Provider</th>
               <th style={thStyle}>显示名</th>
               <th style={thStyle}>上下文</th>
+              <th style={thStyle}>思考档位</th>
               <th style={thStyle}>状态</th>
               <th style={{ ...thStyle, width: 40 }} />
             </tr>
@@ -422,7 +507,7 @@ function ModelsTab(props: {
         </table>
       </div>
 
-      <SaveBar dirty={dirty} busy={busy} onSave={() => void saveEnabled()} onDiscard={() => setEnabledDraft(enabledModels)} />
+      <SaveBar dirty={dirty} busy={busy || savingEnabled} onSave={() => void saveEnabled()} onDiscard={() => setEnabledDraft(enabledModels)} />
     </div>
   )
 }
@@ -450,13 +535,14 @@ function FragmentRow(props: {
         <td style={{ ...tdStyle, color: PAL.text2 }}>{provider}</td>
         <td style={{ ...tdStyle, color: PAL.text2 }}>{model.name ?? '—'}</td>
         <td style={{ ...tdStyle, color: PAL.text2 }}>{formatCtx(model.contextWindow)}</td>
+        <td style={{ ...tdStyle, color: PAL.text2 }}>{formatLevels(model)}</td>
         <td style={tdStyle} onClick={event => event.stopPropagation()}><StatusPill enabled={enabled} onToggle={onToggleEnabled} /></td>
         <td style={tdStyle}>{expanded ? '▾' : '▸'}</td>
       </tr>
       {expanded
         ? (
           <tr>
-            <td colSpan={7} style={{ padding: 0, borderBottom: `1px solid ${PAL.border}` }}>
+            <td colSpan={8} style={{ padding: 0, borderBottom: `1px solid ${PAL.border}` }}>
               <ModelDetail model={model} provider={provider} busy={busy} providerCall={providerCall} inCatalog={inCatalog} />
             </td>
           </tr>
@@ -464,6 +550,16 @@ function FragmentRow(props: {
         : null}
     </>
   )
+}
+
+/** 表格里的思考档位摘要：优先 models.yml 声明，其次 OMP 实测档位。 */
+function formatLevels(model: ControlOmpModelInfo): string {
+  const declared = model.thinking?.levels ?? []
+  if (declared.length > 0) {
+    const defaultLevel = model.thinking?.defaultLevel
+    return declared.map(level => level === defaultLevel ? `${level}*` : level).join(' / ')
+  }
+  return (model.efforts ?? []).join(' / ') || '—'
 }
 
 function ModelDetail(props: {
@@ -474,35 +570,164 @@ function ModelDetail(props: {
   inCatalog: boolean
 }): ReactNode {
   const { model, provider, busy, providerCall, inCatalog } = props
+  const shortId = model.id.includes('/') ? model.id.split('/').slice(1).join('/') : model.id
   const [name, setName] = useState(model.name ?? '')
   const [contextWindow, setContextWindow] = useState(model.contextWindow === undefined ? '' : String(model.contextWindow))
-  const shortId = model.id.includes('/') ? model.id.split('/').slice(1).join('/') : model.id
+  const [maxTokens, setMaxTokens] = useState(model.maxTokens === undefined ? '' : String(model.maxTokens))
+  const [reasoning, setReasoning] = useState(model.reasoning === true)
+  const [levels, setLevels] = useState<string[]>(model.thinking?.levels ?? [])
+  const [defaultLevel, setDefaultLevel] = useState(model.thinking?.defaultLevel ?? '')
+  const [saving, setSaving] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const [localError, setLocalError] = useState('')
+  // 目录里的值变了（保存后宿主重拉）才重置草稿，避免输入过程中被覆盖。
+  useEffect(() => {
+    setName(model.name ?? '')
+    setContextWindow(model.contextWindow === undefined ? '' : String(model.contextWindow))
+    setMaxTokens(model.maxTokens === undefined ? '' : String(model.maxTokens))
+    setReasoning(model.reasoning === true)
+    setLevels(model.thinking?.levels ?? [])
+    setDefaultLevel(model.thinking?.defaultLevel ?? '')
+  }, [model])
 
-  const save = async (): Promise<void> => {
-    const cw = Number(contextWindow)
-    await providerCall({
-      op: 'removeModel', providerId: provider, modelId: shortId,
-    })
-    await providerCall({
-      op: 'addModel', providerId: provider,
-      model: { id: shortId, ...(name.trim() === '' ? {} : { name: name.trim() }), ...(Number.isFinite(cw) && contextWindow !== '' ? { contextWindow: cw } : {}) },
-    })
+  const parseCount = (raw: string, label: string): number | null => {
+    if (raw.trim() === '') return null
+    const value = Number(raw)
+    if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${label}必须是正整数`)
+    return value
   }
 
+  const save = async (): Promise<void> => {
+    setLocalError('')
+    let cw: number | null
+    let mt: number | null
+    try {
+      cw = parseCount(contextWindow, '上下文窗口')
+      mt = parseCount(maxTokens, '最大输出 token')
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : String(error))
+      return
+    }
+    setSaving(true)
+    try {
+      const ok = await providerCall({
+        op: 'updateModel',
+        providerId: provider,
+        modelId: shortId,
+        model: {
+          name: name.trim() === '' ? null : name.trim(),
+          contextWindow: cw,
+          maxTokens: mt,
+          reasoning,
+          thinkingLevels: levels.length === 0 ? null : levels,
+          defaultThinkingLevel: levels.length === 0 ? null : (defaultLevel === '' ? null : defaultLevel),
+        },
+      })
+      if (ok) setLocalError('')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const remove = async (): Promise<void> => {
+    const confirm = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm(`从 models.yml 删除模型 ${shortId}？DSH 里已启用的选择器会随之消失。`)
+      : true
+    if (!confirm) return
+    setLocalError('')
+    setRemoving(true)
+    try {
+      await providerCall({ op: 'removeModel', providerId: provider, modelId: shortId })
+    } finally {
+      setRemoving(false)
+    }
+  }
+
+  const toggleLevel = (level: string): void => {
+    const next = levels.includes(level) ? levels.filter(entry => entry !== level) : [...levels, level]
+    setLevels(next)
+    if (defaultLevel !== '' && !next.includes(defaultLevel)) setDefaultLevel(next[0] ?? '')
+  }
+
+  const measured = model.efforts ?? []
+  const busyHere = busy || saving || removing
+
   return (
-    <div style={{ padding: '12px 16px', background: PAL.panel }}>
-      <div style={{ fontSize: 12, color: PAL.text2, marginBottom: 8 }}>
+    <div style={{ padding: '12px 16px', background: PAL.panel, display: 'grid', gap: 10 }}>
+      <div style={{ fontSize: 12, color: PAL.text2 }}>
         选择器 <code style={{ color: PAL.accentText }}>{model.id}</code>
-        {model.efforts && model.efforts.length > 0 ? <span style={{ marginLeft: 10 }}>档位：{model.efforts.join(' / ')}</span> : null}
+        {measured.length > 0 ? <span style={{ marginLeft: 10 }}>OMP 实测档位：{measured.join(' / ')}</span> : null}
+        {model.input === undefined ? null : <span style={{ marginLeft: 10 }}>输入：{model.input.join(' / ')}</span>}
         {inCatalog ? null : <span style={{ marginLeft: 10, color: PAL.amber }}>未在 models.yml 目录中，仅可启停</span>}
       </div>
       {inCatalog
         ? (
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-            <input value={name} onChange={event => setName(event.target.value)} placeholder="显示名" style={{ ...inputStyle, width: 180 }} />
-            <input value={contextWindow} onChange={event => setContextWindow(event.target.value)} placeholder="上下文窗口" style={{ ...inputStyle, width: 120 }} />
-            <button onClick={() => void save()} disabled={busy} style={{ ...primaryBtnStyle, opacity: busy ? 0.6 : 1 }}>保存字段</button>
-          </div>
+          <>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <label style={fieldLabelStyle}>显示名
+                <input value={name} onChange={event => setName(event.target.value)} placeholder="留空使用模型 id" style={{ ...inputStyle, width: 180 }} />
+              </label>
+              <label style={fieldLabelStyle}>上下文窗口
+                <input value={contextWindow} onChange={event => setContextWindow(event.target.value)} placeholder="如 262144" inputMode="numeric" style={{ ...inputStyle, width: 110 }} />
+              </label>
+              <label style={fieldLabelStyle}>最大输出
+                <input value={maxTokens} onChange={event => setMaxTokens(event.target.value)} placeholder="如 65536" inputMode="numeric" style={{ ...inputStyle, width: 100 }} />
+              </label>
+              <label style={{ ...fieldLabelStyle, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                推理模型
+                <Switch on={reasoning} onChange={setReasoning} disabled={busyHere} />
+              </label>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11.5, color: PAL.text3, minWidth: 56 }}>思考档位</span>
+              <div style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>
+                {THINKING_LEVELS.map(level => {
+                  const on = levels.includes(level)
+                  return (
+                    <button
+                      key={level}
+                      onClick={() => toggleLevel(level)}
+                      disabled={busyHere}
+                      style={{
+                        border: `1px solid ${on ? PAL.accent : PAL.border2}`, borderRadius: 999,
+                        background: on ? PAL.accentSoft : 'transparent', color: on ? PAL.accentText : PAL.text2,
+                        fontSize: 11, padding: '3px 10px', cursor: busyHere ? 'default' : 'pointer',
+                        opacity: busyHere ? 0.6 : 1,
+                      }}
+                    >{level}</button>
+                  )
+                })}
+              </div>
+              {measured.length > 0 && levels.length === 0
+                ? (
+                  <button onClick={() => { setLevels([...measured]); setDefaultLevel(measured[0] ?? '') }} disabled={busyHere} style={{ ...ghostBtnStyle, padding: '3px 9px', fontSize: 11 }}>
+                    使用实测档位
+                  </button>
+                )
+                : null}
+              {levels.length === 0
+                ? <span style={{ fontSize: 11, color: PAL.text3 }}>未声明档位（可选）</span>
+                : (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: PAL.text3 }}>
+                    默认
+                    <select value={defaultLevel} onChange={event => setDefaultLevel(event.target.value)} disabled={busyHere} style={{ ...inputStyle, width: 100 }}>
+                      <option value="">不指定</option>
+                      {levels.map(level => <option key={level} value={level}>{level}</option>)}
+                    </select>
+                  </label>
+                )}
+            </div>
+            {localError === '' ? null : <div role="alert" style={{ fontSize: 11.5, color: PAL.red }}>{localError}</div>}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button onClick={() => void save()} disabled={busyHere} style={{ ...primaryBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busyHere ? 0.6 : 1 }}>
+                {saving ? <BusyLabel text="保存中…" color="#FFFFFF" /> : '保存字段'}
+              </button>
+              <button onClick={() => void remove()} disabled={busyHere} style={{ ...ghostBtnStyle, borderColor: PAL.red, color: PAL.red, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busyHere ? 0.6 : 1 }}>
+                {removing ? <BusyLabel text="删除中…" color={PAL.red} /> : '删除模型'}
+              </button>
+              <span style={{ fontSize: 11, color: PAL.text3 }}>上下文窗口交给 DSH 计算压缩预算；档位写入 models.yml 的 thinking.levels。</span>
+            </div>
+          </>
         )
         : null}
     </div>
@@ -592,16 +817,27 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
     } finally { setBusy(false) }
   }, [control])
 
-  const applyDiff = useCallback(async (applyNew: string[], removeMissing: string[]): Promise<void> => {
+  const applyDiff = useCallback(async (applyNew: DiffApplyModel[], removeMissing: DiffApplyModel[]): Promise<void> => {
     setBusy(true); setError('')
     try {
-      for (const pair of applyNew) {
-        const [providerId, modelId] = pair.split('\u0000')
-        await control.request('ompProviders', { ompProviders: { op: 'addModel', providerId, model: { id: modelId } } }, 60_000)
+      for (const item of applyNew) {
+        // 上游给了上下文 / 最大输出 / 模态就一并写进 models.yml，加进来就能直接用于
+        // 压缩预算与 CUA 能力判断；上游没给的字段不写（避免伪造）。
+        await control.request('ompProviders', {
+          ompProviders: {
+            op: 'addModel',
+            providerId: item.providerId,
+            model: {
+              id: item.modelId,
+              ...(item.contextWindow === undefined ? {} : { contextWindow: item.contextWindow }),
+              ...(item.maxTokens === undefined ? {} : { maxTokens: item.maxTokens }),
+              ...(item.input === undefined ? {} : { input: item.input }),
+            },
+          },
+        }, 60_000)
       }
-      for (const pair of removeMissing) {
-        const [providerId, modelId] = pair.split('\u0000')
-        await control.request('ompProviders', { ompProviders: { op: 'removeModel', providerId, modelId } }, 60_000)
+      for (const item of removeMissing) {
+        await control.request('ompProviders', { ompProviders: { op: 'removeModel', providerId: item.providerId, modelId: item.modelId } }, 60_000)
       }
       await load(true)
       setDiffOpen(false)
@@ -620,20 +856,19 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
   const consoleModels = useMemo(() => mergeConsoleModels(models, providers), [models, providers])
   const modelRoles = useMemo<Record<string, string>>(() => {
     const raw = entries.modelRoles?.value
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, string>
-    return {}
-  }, [entries])
-  const modelRoleEfforts = useMemo<Record<string, string>>(() => {
-    const raw = entries.modelRoleEfforts?.value
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, string>
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    }
     return {}
   }, [entries])
 
   return (
     <section style={{ background: PAL.card, border: `1px solid ${PAL.border}`, borderRadius: 12, overflow: 'hidden' }}>
+      <style>{SPINNER_CSS}</style>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 16px', borderBottom: `1px solid ${PAL.border}`, background: PAL.panel }}>
         <AccentBar />
         <h3 style={{ margin: 0, fontSize: 14, color: PAL.text, fontWeight: 600 }}>OMP 设置</h3>
+        <span title="dsh-tianque-backend-bridge 版本" style={{ padding: '1px 7px', borderRadius: 8, background: PAL.accentSoft, color: PAL.accentText, fontSize: 10.5, fontWeight: 600 }}>v{PLUGIN_VERSION}</span>
         <span style={{ flex: 1 }} />
         <Segmented options={TABS.map(t => ({ value: t.value, label: t.label }))} value={tab} onChange={v => setTab(v as ConsoleTab)} />
       </div>
@@ -662,7 +897,7 @@ export function OmpConsole({ control }: { control: ControlPanel }): ReactNode {
               />
             )
             : tab === 'roles'
-              ? <RolesTab models={models} roles={modelRoles} efforts={modelRoleEfforts} onSet={setConfig} busy={busy} />
+              ? <RolesTab models={models} roles={modelRoles} onSet={setConfig} busy={busy} />
               : tab === 'capability'
                 ? <CapabilityTab entries={entries} onSet={setConfig} busy={busy} />
                 : tab === 'advanced'

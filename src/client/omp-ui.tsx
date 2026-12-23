@@ -42,6 +42,46 @@ export function formatCtx(value: number | undefined): string {
   return String(value)
 }
 
+/** 旋转加载圈的关键帧样式；由渲染控制台的组件注入一次。 */
+export const SPINNER_CSS = '@keyframes tq-bridge-spin{to{transform:rotate(360deg)}}'
+
+/**
+ * 行内加载圈。
+ *
+ * 纯 CSS 动画（不依赖主题变量与第三方组件），跟随按钮文字使用；`aria-hidden`
+ * 避免读屏把装饰元素读出来，状态由按钮文案（获取中… / 保存中…）承担。
+ */
+export function Spinner(props: { size?: number; color?: string }): ReactNode {
+  const { size = 11, color = PAL.text3 } = props
+  return (
+    <span
+      aria-hidden
+      style={{
+        display: 'inline-block',
+        width: size,
+        height: size,
+        border: `1.5px solid ${color}`,
+        borderTopColor: 'transparent',
+        borderRadius: '50%',
+        animation: 'tq-bridge-spin .8s linear infinite',
+        flexShrink: 0,
+        verticalAlign: '-1px',
+      }}
+    />
+  )
+}
+
+/** 按钮里的「加载圈 + 文案」组合。 */
+export function BusyLabel(props: { text: string; color?: string; size?: number }): ReactNode {
+  const { text, color, size } = props
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <Spinner {...(color === undefined ? {} : { color })} {...(size === undefined ? {} : { size })} />
+      {text}
+    </span>
+  )
+}
+
 /** 分段选项卡（页签 / 渠道共用）。 */
 export function Segmented(props: {
   options: ReadonlyArray<{ value: string; label: string; count?: number }>
