@@ -94,3 +94,10 @@ test('cancel maps to cancel and reject/unavailable map to reject', async () => {
   const noApproval = makeBridge({ approvalAvailable: false })
   assert.deepEqual(await noApproval.bridge.resolve(agent(), request(), signal), { kind: 'reject', scope: 'once' })
 })
+
+test('specOf exposes the active preset spec and hides custom presets', () => {
+  const { bridge, setPreset } = makeBridge({ presetName: 'read-only' })
+  assert.deepEqual(bridge.specOf(agent()), { sandbox: 'read-only', approval: 'ask' })
+  setPreset('custom')
+  assert.equal(bridge.specOf(agent()), undefined)
+})

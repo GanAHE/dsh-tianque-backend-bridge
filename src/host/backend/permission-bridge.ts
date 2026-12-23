@@ -43,6 +43,11 @@ export class PermissionBridge {
     }
   }
 
+  /** 会话当前权限预设的沙箱/审批规格；供后端把 DSH 预设映射到自己的权限模式。 */
+  specOf(agent: Agent): PermissionPresetSpec | undefined {
+    return this.presetOf(agent)?.spec
+  }
+
   async resolve(agent: Agent, request: BackendPermissionRequest, signal: AbortSignal): Promise<BackendPermissionDecision> {
     const key = `${String(agent.id)}:${request.toolName}`
     const preset = this.presetOf(agent)

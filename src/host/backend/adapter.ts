@@ -208,6 +208,8 @@ function debug(line: string): void {
 interface PermissionConfigurableProvider extends BackendProvider {
   setPermissionResolver(resolver: (request: import('./types.js').BackendPermissionRequest) => Promise<import('./types.js').BackendPermissionDecision>): void
   setHostTools?(tools: readonly import('./types.js').BackendHostTool[], executor: import('./types.js').BackendHostToolExecutor): Promise<void>
+  /** 把 DSH 权限预设的沙箱级别映射到后端自己的权限模式（如 Codex 的 mode）。 */
+  setPermissionSandbox?(sandbox: string): Promise<void>
 }
 
 export interface BackendAdapterOptions {
@@ -702,6 +704,16 @@ export class BackendAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * DSH 权限预设 → 后端权限模式。外部进程不受 DSH sandbox 约束，若后端自己的模式
+   * 比 DSH 预设更宽（例如 Codex 默认 agent），只读预设就会形同虚设；这里每轮对齐一次。
+   */
+  private async syncSandbox(provider: BackendProvider, agent: Agent): Promise<void> {
+    const sandbox = this.permissions.specOf(agent)?.sandbox
+    if (sandbox === undefined) return
+    await (provider as PermissionConfigurableProvider).setPermissionSandbox?.(sandbox)
+  }
+
   private async providerFor(
     dshSessionId: string,
     backend: BackendId,
@@ -721,7 +733,10 @@ export class BackendAdapter extends LlmAdapter {
       // 与 store 已经不一致：直接复用既不会重建会话也不会写回绑定，
       // 后面 store.update 会抛「no backend session binding」把整轮打断。
       const cached = this.store.get(dshSessionId)
-      if (existing.id === backend && cached !== undefined && cached.backend === backend) return existing
+      if (existing.id === backend && cached !== undefined && cached.backend === backend) {
+        await this.syncSandbox(existing, agent)
+        return existing
+      }
       // 未提交会话换后端（失败轮次重试）：回收旧 provider 重新建会话，不锁死（P2-14）。
       this.providers.delete(dshSessionId)
       await existing.dispose()
@@ -732,6 +747,7 @@ export class BackendAdapter extends LlmAdapter {
     const provider = this.registry.create(backend)
     const configurable = provider as PermissionConfigurableProvider
     configurable.setPermissionResolver?.(request => this.permissions.resolve(agent, request, options.signal ?? new AbortController().signal))
+    await this.syncSandbox(provider, agent)
     const cwd = agent.session.header.cwd
     if (cwd === undefined) throw new Error('agent session has no working directory')
     const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined
