@@ -14,6 +14,7 @@ import {
   type ControlOmpProvidersArgs,
   type ControlOmpProvidersResult,
   type ControlOmpMemoryArgs,
+  type ControlProbeResult,
   type ControlStatus,
   type ControlUpdateResult,
 } from '../shared/control.js'
@@ -22,12 +23,14 @@ import { BACKEND_LABELS, type BackendId } from '../shared/routes.js'
 import type { BackendSessionStore } from './backend/registry.js'
 import type { BackendSessionCatalog } from './session-catalog.js'
 import { applySessionTitle, importBackendHistory, type HistoryImportOptions } from './history.js'
-import { checkOmpSelfUpdate, checkUpdate, compareVersions, probeVersion, runOmpSelfUpdate, runUpdate } from './tooling.js'
+import { checkOmpSelfUpdate, checkUpdate, compareVersions, isLauncherCommand, pinnedPackageVersion, probeVersion, runOmpSelfUpdate, runUpdate } from './tooling.js'
 
 export interface ControlBackendEntry {
   id: BackendId
   enabled: boolean
   command: string
+  /** 启动器参数（`npx -y pkg@1.2.3`）；固定版本即当前后端版本。 */
+  args?: string[]
   updateManager?: 'npm' | 'bun'
   updatePackage?: string
 }
@@ -56,6 +59,8 @@ export interface ControlServiceOptions {
   history?: HistoryImportOptions
   /** 导出诊断包（用户问题定位）。 */
   diagnostics: () => Promise<ControlDiagnosticsResult>
+  /** 连接自检：拉起后端读一次模型目录（不写会话、不改配置）。 */
+  probe?: (backend: BackendId) => Promise<ControlProbeResult>
   /** OMP 配置读写（列表 / 写入 / 重置）。 */
   ompConfig: OmpConfigControl
   /** OMP 可用模型清单（供模型/角色配置 UI 用；缺省为空）。 */
@@ -241,6 +246,12 @@ export class ControlService {
         return { id: request.id, ok: true, data: await this.status(request.args?.backend) }
       case 'diagnostics':
         return { id: request.id, ok: true, data: await this.options.diagnostics() }
+      case 'probe': {
+        const backend = request.args?.backend
+        if (backend === undefined) throw new Error('probe 需要 backend 参数')
+        if (this.options.probe === undefined) throw new Error('当前宿主不支持连接自检')
+        return { id: request.id, ok: true, data: await this.options.probe(backend as BackendId) }
+      }
       case 'conflicts':
         // 轻量探测：只回报路由冲突，不触发任何版本探测。
         return {
@@ -332,6 +343,7 @@ export class ControlService {
       if (!entry.enabled) continue
       if (only !== undefined && entry.id !== only) continue
       const info: ControlStatus['backends'][string] = {}
+      const pinned = pinnedPackageVersion(entry.args ?? [], entry.updatePackage ?? '')
       // OMP 自带更新通道（`omp update --check` / `omp update`），不依赖 npm/bun 包名；
       // 旧版 OMP 没有 update 子命令时回退到原来的包管理器逻辑或只探版本。
       let ompSelfChecked = false
@@ -349,7 +361,7 @@ export class ControlService {
       if (ompSelfChecked) {
         // 已由 OMP 自更新通道给出结果。
       } else if (entry.updatePackage !== undefined && entry.updatePackage !== '') {
-        const checked = await checkUpdate(entry.updateManager ?? 'npm', entry.command, entry.updatePackage)
+        const checked = await checkUpdate(entry.updateManager ?? 'npm', entry.command, entry.updatePackage, pinned)
         info.packageName = entry.updatePackage
         info.manager = entry.updateManager ?? 'npm'
         if (checked.cliVersion !== undefined) info.version = checked.cliVersion
@@ -358,9 +370,15 @@ export class ControlService {
         if (checked.updateAvailable !== undefined) info.updateAvailable = checked.updateAvailable
         if (checked.error !== undefined) info.error = checked.error
       } else {
-        const probed = await probeVersion(entry.command)
-        if (probed.version !== undefined) info.version = probed.version
-        if (probed.error !== undefined) info.error = probed.error
+        // npx 启动且没配包名时无法探版本：报包管理器版本会误导，直接说明原因。
+        if (isLauncherCommand(entry.command)) {
+          if (pinned !== undefined) info.version = pinned
+          else info.error = '启动器命令无法探测版本，请填写更新包名'
+        } else {
+          const probed = await probeVersion(entry.command)
+          if (probed.version !== undefined) info.version = probed.version
+          if (probed.error !== undefined) info.error = probed.error
+        }
       }
       backends[entry.id] = info
     }
@@ -400,7 +418,7 @@ export function isMutatingRequest(request: ControlRequest): boolean {
       return request.args?.ompConfig?.op === 'set' || request.args?.ompConfig?.op === 'reset'
     case 'ompProviders': {
       const op = request.args?.ompProviders?.op
-      return op === 'setField' || op === 'addModel' || op === 'removeModel'
+      return op === 'setField' || op === 'addModel' || op === 'updateModel' || op === 'removeModel'
     }
     case 'ompMemory':
       return request.args?.ompMemory?.op === 'delete'

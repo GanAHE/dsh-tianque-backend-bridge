@@ -10,7 +10,7 @@ import { BackendRegistry, BackendSessionStore } from './host/backend/registry.js
 import { decideBackend, hasCommittedTurn } from './host/backend/guard.js'
 import { bridgeNotice } from './host/backend/notice.js'
 import type { BackendId } from './shared/routes.js'
-import { backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
+import { BACKEND_LABELS, backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
 import { ControlService } from './host/control.js'
 import { OmpConfigService } from './host/omp-config.js'
 import { defaultModelsPath, OmpModelsService } from './host/omp-models.js'
@@ -434,6 +434,32 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
       ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
     },
+    // 连接自检：真的拉起一次后端读模型目录。Codex 未登录 / npx 拉包失败时，
+    // 用户在这里就能看到原因，而不是发一条消息才发现后端不可用。
+    probe: async backend => {
+      const started = Date.now()
+      let provider: ReturnType<typeof registry.create> | undefined
+      try {
+        provider = registry.create(backend)
+        const models = await Promise.race([
+          provider.listModels(),
+          new Promise<never>((_, reject) => {
+            setTimeout(() => reject(new Error('连接自检超时（20 秒）')), 20_000).unref()
+          }),
+        ])
+        recordEvent('probe', `backend=${backend} ok models=${models.length}`)
+        return { backend, ok: true, models: models.length, elapsedMs: Date.now() - started }
+      } catch (error) {
+        const raw = error instanceof Error ? error.message : String(error)
+        const message = raw.includes('not registered')
+          ? `${BACKEND_LABELS[backend]} 未注册：请先启用并保存，然后重载插件 / 重启 DSH（${raw}）`
+          : raw
+        recordEvent('probe', `backend=${backend} failed: ${message}`)
+        return { backend, ok: false, models: 0, error: message, elapsedMs: Date.now() - started }
+      } finally {
+        await provider?.dispose().catch(() => undefined)
+      }
+    },
     // 诊断导出：会话执行出问题时，用户可以直接下载这份 JSON 贴进 issue。
     diagnostics: async () => {
       const cataloged = await registry.listModels().catch(() => [])
@@ -461,7 +487,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           ...(record.createdAt === '' ? {} : { createdAt: record.createdAt }),
         })),
         debugLogTail: readDebugLogTail(),
-        extra: { agentRegistry: adapter.diagnoseAgents() },
+        extra: { agentRegistry: adapter.diagnoseAgents(), modelDiscoveryErrors: registry.modelDiscoveryErrors() },
       })
     },
   })

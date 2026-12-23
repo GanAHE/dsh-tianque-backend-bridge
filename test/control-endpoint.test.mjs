@@ -45,6 +45,7 @@ test('write operations are recognised', () => {
   assert.equal(isMutatingRequest({ id: '1', action: 'update', args: { backend: 'omp' } }), true)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompConfig', args: { ompConfig: { op: 'set' } } }), true)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompProviders', args: { ompProviders: { op: 'setField' } } }), true)
+  assert.equal(isMutatingRequest({ id: '1', action: 'ompProviders', args: { ompProviders: { op: 'updateModel' } } }), true)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompMemory', args: { ompMemory: { op: 'list' } } }), false)
   assert.equal(isMutatingRequest({ id: '1', action: 'ompMemory', args: { ompMemory: { op: 'delete', id: 'm1' } } }), true)
 })
@@ -154,4 +155,44 @@ test('a well formed request is answered', async () => {
     const body = await response.json()
     assert.equal(body.ok, true)
   })
+})
+
+// ---- 连接自检（probe） ----
+
+test('probe reports backend connectivity and requires a backend argument', async () => {
+  const service = new ControlService({
+    ctx: { logger },
+    store: { get: () => undefined },
+    catalog: { list: async () => ({ backend: 'codex', sessions: [] }) },
+    ompConfig: { handle: async args => ({ op: args.op }) },
+    ompProviders: { handle: async args => ({ op: args.op }) },
+    diagnostics: async () => ({ filename: 'd.json', json: '{}' }),
+    backends: () => [],
+    conflicts: () => [],
+    activeSessions: () => 0,
+    probe: async backend => ({ backend, ok: backend === 'codex', models: backend === 'codex' ? 3 : 0, elapsedMs: 12, ...(backend === 'codex' ? {} : { error: 'not registered' }) }),
+  })
+  try {
+    await service.start()
+    const port = service.boundPort
+    const call = async body => {
+      const response = await fetch(`http://127.0.0.1:${port}/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Dsh-Bridge': '1' },
+        body: JSON.stringify(body),
+      })
+      return await response.json()
+    }
+    const ok = await call({ id: '1', action: 'probe', args: { backend: 'codex' } })
+    assert.equal(ok.ok, true)
+    assert.equal(ok.data.ok, true)
+    assert.equal(ok.data.models, 3)
+    const missing = await call({ id: '2', action: 'probe', args: {} })
+    assert.equal(missing.ok, false)
+    assert.match(missing.error, /backend/)
+    // 自检不是写操作：不触发写锁 / 活动会话守卫。
+    assert.equal(isMutatingRequest({ id: '3', action: 'probe', args: { backend: 'codex' } }), false)
+  } finally {
+    service.dispose()
+  }
 })

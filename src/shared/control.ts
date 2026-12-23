@@ -73,8 +73,27 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'ompConfig' | 'ompProviders' | 'ompMemory'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'probe' | 'ompConfig' | 'ompProviders' | 'ompMemory'
 
+/** 连接自检：拉起一次后端并读模型目录，验证命令 / 登录 / 协议是否真的可用。 */
+export interface ControlProbeResult {
+  backend: string
+  ok: boolean
+  /** 发现的模型数量；0 且 ok 表示后端可用但没有公布模型。 */
+  models: number
+  /** 失败原因（命令不存在、未登录、握手超时等）。 */
+  error?: string
+  /** 耗时毫秒，便于判断是慢还是挂。 */
+  elapsedMs: number
+}
+
+
+/** models.yml 里一个模型声明的思考档位（`thinking: { mode, levels, defaultLevel }`）。 */
+export interface ControlOmpThinking {
+  mode?: string
+  levels: string[]
+  defaultLevel?: string
+}
 
 /** OMP provider 目录里单个模型（models.yml）。 */
 export interface ControlOmpProviderModel {
@@ -83,6 +102,10 @@ export interface ControlOmpProviderModel {
   contextWindow?: number
   maxTokens?: number
   reasoning?: boolean
+  /** 声明的输入模态（text / image）。 */
+  input?: string[]
+  /** 声明的思考档位；未声明时省略。 */
+  thinking?: ControlOmpThinking
 }
 
 /** OMP models.yml 的 provider 投影（apiKey 只报是否已设置）。 */
@@ -96,12 +119,29 @@ export interface ControlOmpProviderInfo {
 }
 
 export interface ControlOmpProvidersArgs {
-  op: 'list' | 'setField' | 'addModel' | 'removeModel' | 'upstream'
+  op: 'list' | 'setField' | 'addModel' | 'updateModel' | 'removeModel' | 'upstream'
   providerId?: string
   field?: 'baseUrl' | 'api' | 'apiKey'
   value?: string
-  model?: { id?: string; name?: string; contextWindow?: number; maxTokens?: number }
+  model?: {
+    id?: string
+    name?: string | null
+    contextWindow?: number | null
+    maxTokens?: number | null
+    reasoning?: boolean | null
+    input?: string[] | null
+    thinkingLevels?: string[] | null
+    defaultThinkingLevel?: string | null
+    thinkingMode?: string | null
+  }
   modelId?: string
+}
+
+/** 上游 `/models` 响应里能拿到的模型元数据（不是所有网关都给）。 */
+export interface ControlOmpUpstreamModelMeta {
+  contextWindow?: number
+  maxTokens?: number
+  input?: string[]
 }
 
 /** 某 provider 上游 `/models` 拉取结果。 */
@@ -110,6 +150,8 @@ export interface ControlOmpUpstreamProvider {
   ok: boolean
   /** 上游返回的模型 id 列表（按字典序）。 */
   models: string[]
+  /** 与 `models` 同键的元数据（上游带了上下文 / 最大输出 / 模态时才有）。 */
+  meta?: Record<string, ControlOmpUpstreamModelMeta>
   error?: string
 }
 
@@ -117,6 +159,8 @@ export interface ControlOmpProvidersResult {
   op: string
   providers?: ControlOmpProviderInfo[]
   providerId?: string
+  /** op=updateModel / removeModel 时被改动的模型 id。 */
+  modelId?: string
   /** op=upstream 时的各 provider 上游模型清单。 */
   upstream?: ControlOmpUpstreamProvider[]
 }
@@ -137,6 +181,14 @@ export interface ControlOmpModelInfo {
   name?: string
   provider?: string
   contextWindow?: number
+  /** 单次请求最大输出 token（models.yml `maxTokens`）。 */
+  maxTokens?: number
+  /** 是否声明为推理模型（models.yml `reasoning`）。 */
+  reasoning?: boolean
+  /** 声明的输入模态（models.yml `input`）。 */
+  input?: string[]
+  /** models.yml 里声明的思考档位。 */
+  thinking?: ControlOmpThinking
   /** 该模型已知的思考档位（无则为空）。 */
   efforts?: string[]
 }
@@ -234,6 +286,7 @@ export type ControlResponseData =
   | ControlSessionList
   | ControlDeleteResult
   | ControlPrebindResult
+  | ControlProbeResult
   | ControlDiagnosticsResult
   | ControlOmpConfigResult
   | ControlOmpProvidersResult
