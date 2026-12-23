@@ -26,6 +26,7 @@ import { BackendToolJournal } from './tool-journal.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
+import { healModelSelector, isKnownModelSelector } from './model-alias.js'
 import { createHash } from 'node:crypto'
 import { rootAgentsOf, rootOf, serviceOf, unwrapService } from '../service-access.js'
 
@@ -456,12 +457,15 @@ export class BackendAdapter extends LlmAdapter {
   async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const backend = backendOfProvider(provider)
     if (backend === undefined) throw new Error(`unknown backend route: ${provider}`)
-    const models = await this.registry.listModels(backend)
-    const found = models.find(candidate => candidate.id === model)
+    const models = await this.registry.ensureModels(backend)
+    // 已失效的旧选择器（provider 改名）在这里就修好：DSH 用它算上下文窗口，
+    // 修不好时切换模型/压缩会拿「不存在的模型」去比窗口，直接判定失败。
+    const healed = healModelSelector(model, models)
+    const found = models.find(candidate => candidate.id === healed)
     return {
       provider,
-      id: model,
-      name: found?.name ?? model,
+      id: healed,
+      name: found?.name ?? healed,
       description: found?.provider,
       context: found?.contextWindow === undefined ? undefined : { contextWindow: found.contextWindow },
       ...(found?.inputModalities === undefined ? {} : { inputModalities: found.inputModalities }),
@@ -507,13 +511,31 @@ export class BackendAdapter extends LlmAdapter {
       const promptText = text.join('\n\n')
       if (promptText === '' && images.length === 0) throw new Error('backend bridge received an empty auxiliary prompt')
       const signal = options.signal ?? new AbortController().signal
-      recordEvent('adapter', `auxiliary ${String(options.purpose)} backend=${backend} model=${options.model} chars=${promptText.length}`)
+      // 辅助请求（压缩摘要 / 标题）可能带着改名前的旧选择器；修不好就丢掉覆盖，
+      // 让 OMP 用它自己的当前模型——摘要用错模型远好过整轮切换失败。
+      const catalog = await this.registry.ensureModels(backend).catch(() => [])
+      const requested = healModelSelector(options.model, catalog)
+      // 请求里的选择器彻底失效时，优先沿用这个会话绑定后端的模型（压缩摘要应与
+      // 主会话同一后端/模型），实在没有才让后端用默认模型。
+      const bound = options.sessionId === undefined
+        ? undefined
+        : this.store.get(String(options.sessionId))?.model
+      const boundModel = bound === undefined ? undefined : healModelSelector(bound, catalog)
+      const overrideModel = catalog.length === 0
+        ? options.model
+        : isKnownModelSelector(requested, catalog)
+          ? requested
+          : boundModel !== undefined && isKnownModelSelector(boundModel, catalog) ? boundModel : ''
+      if (overrideModel !== options.model) {
+        recordEvent('adapter', `auxiliary ${String(options.purpose)} model remapped ${options.model} -> ${overrideModel === '' ? '(backend default)' : overrideModel}`)
+      }
+      recordEvent('adapter', `auxiliary ${String(options.purpose)} backend=${backend} model=${overrideModel} chars=${promptText.length}`)
       const translator = new BackendStreamTranslator()
       for await (const event of provider.promptOnce({
         text: promptText,
         images,
         signal,
-        model: options.model,
+        model: overrideModel,
         cwd,
         ...(options.reasoningEffort === undefined ? {} : { thinking: String(options.reasoningEffort) }),
       })) {
@@ -568,9 +590,16 @@ export class BackendAdapter extends LlmAdapter {
     }
     // 切换请求被忽略时沿用已绑定后端上次实际使用的模型/强度，避免跨后端的模型 id 打到错误后端。
     const boundModel = decision.binding?.model
-    const model = decision.fallback && boundModel !== undefined && boundModel !== '' && boundModel !== 'native'
+    const requestedModel = decision.fallback && boundModel !== undefined && boundModel !== '' && boundModel !== 'native'
       ? boundModel
       : options.model
+    // 绑定 / 会话头里的旧选择器（provider 改名后）先修回当前目录；否则 set_model 报
+    // 「Model not found」，寻址到的上下文窗口也缺失，切换模型与压缩都会失败。
+    const catalog = await this.registry.ensureModels(backend).catch(() => [])
+    const model = healModelSelector(requestedModel, catalog)
+    if (model !== requestedModel) {
+      recordEvent('adapter', `model selector healed ${requestedModel} -> ${model} session=${sessionId}`)
+    }
     const thinking = decision.fallback ? decision.binding?.thinking : options.reasoningEffort
     const provider = await this.providerFor(sessionId, backend, agent, options, model, thinking, toolBridge)
     // 工具集在本步发生变化时，热更新后端的宿主工具声明。
@@ -609,6 +638,10 @@ export class BackendAdapter extends LlmAdapter {
     if (promptText === '' && prompt.images.length === 0) throw new Error('backend bridge received an empty user prompt')
     const signal = options.signal ?? new AbortController().signal
     await provider.setModel(model)
+    if (this.store.get(sessionId)?.model !== model) {
+      // 把修好的选择器写回绑定：下一次切换/续跑不再拿着改名前的旧名字去寻址。
+      await this.store.update(sessionId, { model })
+    }
     if (thinking !== undefined) await provider.setThinking(thinking)
     const plan = planNotice !== undefined
     await provider.setPlanMode(plan)

@@ -13,6 +13,8 @@ function createStubOmp ({
   promptDelayMs = 0,
   /** 后端会话的初始模型；与 DSH 请求的模型不同，用来验证模型真的下发。 */
   initialModel,
+  /** 与真实 omp 一致：set_model 只接受目录里的 provider/id，其余回 Model not found。 */
+  rejectUnknownModel = false,
 } = {}) {
   const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0 }
 
@@ -29,6 +31,9 @@ function createStubOmp ({
         return respond({ models })
       case 'set_model':
         state.setModelCalls += 1
+        if (rejectUnknownModel && !models.some(model => model.provider === frame.provider && model.id === frame.modelId)) {
+          return fail(`Model not found: ${frame.provider}/${frame.modelId}`)
+        }
         state.model = `${frame.provider}/${frame.modelId}`
         return respond({})
       case 'set_thinking_level':
@@ -169,4 +174,67 @@ test('disposing during an OMP prompt ends it with BRIDGE_CLOSED', async () => {
   await drain
   const complete = events.filter(event => event.type === 'complete').at(-1)
   assert.equal(complete.failure.code, 'BRIDGE_CLOSED')
+})
+
+// —— provider 改名后的旧选择器（AIFramware → tianque-local-ai） ——
+
+const RENAMED_MODELS = [{
+  provider: 'tianque-local-ai',
+  id: 'qwen4-35b-a3b-abliterated-df2-256k',
+  name: 'Qwen4',
+  contextWindow: 262144,
+  reasoning: true,
+  thinking: { efforts: ['low', 'high'] },
+}]
+
+test('set_model heals a selector whose provider was renamed and reports the effective model', async () => {
+  const agent = createStubOmp({ models: RENAMED_MODELS, rejectUnknownModel: true })
+  const warnings = []
+  const omp = new OmpBackendProvider({
+    command: 'stub-omp',
+    cwd: process.cwd(),
+    spawn: agent.spawn,
+    onStderr: line => warnings.push(line),
+  })
+  const session = await omp.createSession({ cwd: process.cwd(), model: 'tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k' })
+  assert.equal(session.model, 'tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k')
+
+  await omp.setModel('AIFramware/qwen4-35b-a3b-abliterated-df2-256k')
+
+  assert.equal(agent.state.setModelCalls, 2, 'the stale selector is rejected once, then retried with the renamed provider')
+  assert.equal(agent.state.model, 'tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k')
+  assert.equal(omp.session?.model ?? session.model, 'tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k')
+  assert.ok(warnings.some(line => line.includes('model selector remapped')), 'the remap is logged for diagnostics')
+  await omp.dispose()
+})
+
+test('an unhealable selector still fails the main session setModel instead of silently switching', async () => {
+  const agent = createStubOmp({ models: RENAMED_MODELS, rejectUnknownModel: true })
+  const omp = provider(agent)
+  await omp.createSession({ cwd: process.cwd(), model: 'tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k' })
+  await assert.rejects(omp.setModel('gone-provider/missing-model'), /Model not found: gone-provider\/missing-model/)
+  await omp.dispose()
+})
+
+test('promptOnce (compaction / title) falls back to the backend model when the selector is dead', async () => {
+  const agent = createStubOmp({ models: RENAMED_MODELS, rejectUnknownModel: true })
+  const warnings = []
+  const omp = new OmpBackendProvider({
+    command: 'stub-omp',
+    cwd: process.cwd(),
+    spawn: agent.spawn,
+    onStderr: line => warnings.push(line),
+  })
+  const chunks = []
+  for await (const event of omp.promptOnce({
+    text: 'summarize',
+    model: 'gone-provider/missing-model',
+    cwd: process.cwd(),
+    signal: new AbortController().signal,
+  })) chunks.push(event)
+
+  assert.equal(agent.state.prompts, 1, 'the auxiliary prompt still runs')
+  assert.ok(chunks.some(chunk => chunk.type === 'text-delta'))
+  assert.ok(warnings.some(line => line.includes('auxiliary model gone-provider/missing-model rejected')))
+  await omp.dispose()
 })

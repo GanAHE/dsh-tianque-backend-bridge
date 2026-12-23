@@ -190,7 +190,9 @@ test('purpose requests use promptOnce on a fresh provider and render all message
     assert.ok(seen.once[0].text.includes('回答'))
     assert.ok(seen.once[0].text.includes('COMPACTION_INSTRUCTION'))
     assert.equal(seen.prompts, 0)
-    assert.equal(seen.disposed, 1)
+    // 辅助请求的临时 provider 必须被释放；模型目录发现（修旧选择器）也会各建一个临时
+    // provider 并释放，所以这里只要求「有释放」，不锚定具体实例数。
+    assert.ok(seen.disposed >= 1)
     const joined = chunks.map(c => c.type === 'text-delta' ? c.text : '').join('')
     assert.equal(joined, 'summary')
     assert.ok(chunks.some(c => c.type === 'finish'))

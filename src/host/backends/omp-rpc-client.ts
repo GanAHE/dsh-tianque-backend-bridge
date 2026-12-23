@@ -13,6 +13,7 @@ import type {
   BackendUsage,
 } from '../backend/types.js'
 import { bridgeTeardownFailure } from '../backend/types.js'
+import { healModelSelector } from '../backend/model-alias.js'
 
 export interface OmpRpcClientOptions {
   command?: string
@@ -389,10 +390,29 @@ export class OmpRpcClient extends EventEmitter {
     return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(value => ({ id: value, name: value }))
   }
 
-  async setModel(selector: string): Promise<void> {
+  /**
+   * 选择模型；返回真正生效的选择器。
+   *
+   * OMP 的 `set_model` 用 `provider/modelId` 精确匹配 `enabledModels` 目录，provider
+   * 改名后旧名会回 `Model not found`。这里在失败时按当前目录把「provider 段已消失、
+   * id 段唯一」的旧选择器修一次再下发，避免一次改名让旧会话永久报错。
+   */
+  async setModel(selector: string): Promise<string> {
     const slash = selector.indexOf('/')
     if (slash <= 0) throw new Error(`invalid OMP model selector: ${selector}`)
-    await this.request('set_model', { provider: selector.slice(0, slash), modelId: selector.slice(slash + 1) })
+    try {
+      await this.request('set_model', { provider: selector.slice(0, slash), modelId: selector.slice(slash + 1) })
+      return selector
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/model not found/i.test(message)) throw error
+      const healed = healModelSelector(selector, await this.listModels().catch(() => []))
+      if (healed === selector) throw error
+      const healedSlash = healed.indexOf('/')
+      await this.request('set_model', { provider: healed.slice(0, healedSlash), modelId: healed.slice(healedSlash + 1) })
+      this.options.onStderr?.(`[omp] model selector remapped: ${selector} -> ${healed}`)
+      return healed
+    }
   }
 
   async setThinking(level: string): Promise<void> {

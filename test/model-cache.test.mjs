@@ -153,3 +153,66 @@ test('an old cache format is ignored so new model fields (inputModalities) are r
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('ensureModels waits for a cold catalog once, then serves it without another discovery', async () => {
+  let calls = 0
+  const registry = new BackendRegistry({ cacheTtlMs: 60_000 })
+  registry.register({
+    id: 'omp',
+    create: () => ({
+      async listModels () {
+        calls += 1
+        return [{ id: 'laptop/qwen', name: 'Qwen', provider: 'laptop', contextWindow: 200000 }]
+      },
+      async dispose () {},
+    }),
+  })
+  assert.deepEqual((await registry.ensureModels('omp')).map(model => model.id), ['laptop/qwen'])
+  assert.equal(calls, 1)
+  assert.deepEqual((await registry.ensureModels('omp')).map(model => model.id), ['laptop/qwen'])
+  assert.equal(calls, 1, 'a warm catalog is served without spawning discovery again')
+})
+
+test('ensureModels caches an empty catalog for the TTL instead of rediscovering on every call', async () => {
+  let calls = 0
+  const registry = new BackendRegistry({ cacheTtlMs: 60_000 })
+  registry.register({
+    id: 'codex',
+    create: () => ({
+      async listModels () {
+        calls += 1
+        return []
+      },
+      async dispose () {},
+    }),
+  })
+  assert.deepEqual(await registry.ensureModels('codex'), [])
+  assert.deepEqual(await registry.ensureModels('codex'), [])
+  assert.equal(calls, 1, 'an empty result is a confirmed negative, not a reason to respawn discovery')
+  // 未注册的后端不触发任何发现。
+  assert.deepEqual(await registry.ensureModels('pi'), [])
+})
+
+test('model discovery failures are recorded for diagnostics and cleared after a later success', async () => {
+  let fail = true
+  const registry = new BackendRegistry({ cacheTtlMs: 60_000 })
+  registry.register({
+    id: 'codex',
+    create: () => ({
+      async listModels () {
+        if (fail) throw new Error('codex auth required')
+        return [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', provider: 'openai' }]
+      },
+      async dispose () {},
+    }),
+  })
+  assert.deepEqual(await registry.ensureModels('codex'), [])
+  const errors = registry.modelDiscoveryErrors()
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].backend, 'codex')
+  assert.match(errors[0].message, /codex auth required/)
+  fail = false
+  await registry.invalidateModels('codex')
+  assert.deepEqual((await registry.ensureModels('codex')).map(model => model.id), ['gpt-5-codex'])
+  assert.deepEqual(registry.modelDiscoveryErrors(), [])
+})

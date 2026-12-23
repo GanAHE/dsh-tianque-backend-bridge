@@ -275,7 +275,15 @@ export class OmpBackendProvider implements BackendProvider {
   async *promptOnce(input: import('../backend/types.js').BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<import('../backend/types.js').BackendEvent> {
     const client = await this.open(input.cwd, true)
     try {
-      if (input.model !== '' && input.model !== undefined) await client.setModel(input.model)
+      if (input.model !== '' && input.model !== undefined) {
+        // 辅助请求（标题 / 压缩摘要）绝不能因为一个失效的模型选择器整轮失败：
+        // 后端拒绝时退回它自己的当前模型，摘要仍能生成。
+        try {
+          await client.setModel(input.model)
+        } catch (error) {
+          this.options.onStderr?.(`[omp] auxiliary model ${input.model} rejected, using backend default: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       if (input.thinking !== undefined) await client.setThinking(input.thinking)
       yield* client.prompt(input.text, input.images ?? [], input.signal, 'auxiliary')
     } finally {
@@ -290,8 +298,8 @@ export class OmpBackendProvider implements BackendProvider {
   async setModel(model: string): Promise<void> {
     if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
     if (this.session.model === model) return
-    await this.client.setModel(model)
-    this.session.model = model
+    // 客户端会在 provider 改名后把旧选择器修回目录里的新名字，这里记录真正生效的值。
+    this.session.model = await this.client.setModel(model)
   }
 
   async setThinking(level: string): Promise<void> {

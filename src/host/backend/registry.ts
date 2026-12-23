@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BackendId, BackendModel, BackendProvider, BackendSession } from './types.js'
 import { canonicalBackendId } from '../../shared/routes.js'
+import { recordEvent } from '../diagnostics.js'
 
 export interface BackendSessionRecord {
   dshSessionId: string
@@ -86,6 +87,8 @@ export class BackendRegistry {
   private readonly providers = new Map<BackendId, BackendProviderFactory>()
   private readonly modelCache = new Map<BackendId, { at: number; key?: string; models: Array<BackendModel & { backend: BackendId }> }>()
   private readonly modelInFlight = new Map<BackendId, Promise<void>>()
+  /** 最近一次模型发现失败原因；诊断包与配置页要能看到「为什么这个后端没有模型」。 */
+  private readonly modelErrors = new Map<BackendId, { at: string; message: string }>()
   private persistQueue: Promise<void> = Promise.resolve()
   private readonly cacheReady: Promise<void>
   private readonly cachePath: string | undefined
@@ -127,6 +130,28 @@ export class BackendRegistry {
     return catalog
   }
 
+  /**
+   * 取一个后端的模型目录；目录为空（冷启动 / 刚加载）时等待一次发现完成。
+   *
+   * 与 {@link listModels} 的区别：这里不会返回「空目录 + 后台刷新」，因为调用方
+   * 要用目录修旧模型选择器（provider 改名后）。只有确实没有目录时才阻塞，
+   * 已有目录（哪怕已过 TTL）立即返回，不把聊天请求挂在一次发现后面。
+   */
+  async ensureModels(backend: BackendId): Promise<Array<BackendModel & { backend: BackendId }>> {
+    await this.cacheReady
+    const factory = this.providers.get(backend)
+    if (factory === undefined) return []
+    const cached = this.modelCache.get(backend)
+    if (cached !== undefined) {
+      const matches = cached.key === undefined || cached.key === (factory.cacheKey?.() ?? '')
+      // 有目录就先用（陈旧目录修旧选择器也比阻塞好）；空目录在 TTL 内也算已确认，
+      // 避免「后端确实没有模型」时每次解析都又起一次发现进程。
+      if (matches && (cached.models.length > 0 || Date.now() - cached.at <= this.cacheTtlMs)) return cached.models
+    }
+    await this.refreshModels(backend, true)
+    return this.modelCache.get(backend)?.models ?? []
+  }
+
   private async refreshModels(id: BackendId, retryIfBusy = false): Promise<void> {
     const running = this.modelInFlight.get(id)
     if (running !== undefined) {
@@ -146,11 +171,16 @@ export class BackendRegistry {
         const models = entries.map(model => ({ ...model, backend: id }))
         const key = this.providers.get(id)?.cacheKey?.() ?? ''
         this.modelCache.set(id, { at: Date.now(), key, models })
+        this.modelErrors.delete(id)
         this.options.onModelsUpdated?.(id)
         // 落盘失败不能挡住内存目录更新与通知；临时文件由 persistModelCache 自己清理。
         await this.persistModelCache().catch(() => undefined)
-      } catch {
-        // Keep the previous catalog; the next menu open can retry.
+      } catch (error) {
+        // 保留旧目录，下次打开菜单会重试；但失败原因必须留痕：
+        // Codex 未登录 / npx 拉包失败时目录为空，静默失败会让用户以为后端坏了。
+        const message = error instanceof Error ? error.message : String(error)
+        this.modelErrors.set(id, { at: new Date().toISOString(), message })
+        recordEvent('models', `discovery failed backend=${id}: ${message}`)
       } finally {
         await provider?.dispose().catch(() => undefined)
       }
@@ -171,6 +201,11 @@ export class BackendRegistry {
     await this.cacheReady
     this.modelCache.delete(backend)
     await this.refreshModels(backend, true)
+  }
+
+  /** 模型发现失败快照（诊断用；成功后自动清除）。 */
+  modelDiscoveryErrors(): Array<{ backend: BackendId; at: string; message: string }> {
+    return [...this.modelErrors.entries()].map(([backend, entry]) => ({ backend, ...entry }))
   }
 
   private async loadModelCache(): Promise<void> {
