@@ -4,7 +4,7 @@
 
 ## 状态
 
-当前为 `0.0.9` beta。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
+当前为 `0.1.0`。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
 
 建议验证环境：DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
 
@@ -74,7 +74,8 @@ dsh --profile bridge-test --dump-config
 已实现：
 
 - 配置页按后端分 Tab（OMP / OpenCode / 通用），会话列表懒加载（展开才查询）
-- 后端版本显示、更新检查（npm / bun 映射可配）、执行更新（固定白名单命令，活动会话时禁用）
+- 后端版本显示、更新检查（npm / bun 映射可配）、执行更新（固定白名单命令，活动会话时禁用）；npx 启动的后端按参数里的固定版本显示版本，不再把 npm 自己的版本当后端版本
+- 连接自检：配置页「测试连接」拉起一次后端读模型目录，直接给出模型数或失败原因（命令不存在 / 未登录 / 握手超时），不发送对话
 - 后端会话管理：列表、打开为新会话（已绑定则跳转）、删除（后端 + DSH 会话都删，带确认弹窗）
 - 打开既有后端会话时导入历史：把 OMP / OpenCode 会话尾部的真实对话（最近 60 条、单条 8 千字、总计 12 万字以内）按 DSH 事件模型写成 turn/step + 用户/助手消息，界面不再是空白新会话；会话标题回填成后端标题，会话顶部有一张上下文提示卡写明来源与导入条数；导入失败也会在会话里写明原因
 - 诊断导出：设置页「通用 → 诊断」一键下载 JSON（版本、脱敏后的配置、各模型真实档位与上下文窗口、会话绑定、最近 400 条关键事件、debug.log 尾部），不需要开调试环境变量
@@ -83,12 +84,18 @@ dsh --profile bridge-test --dump-config
 - 三层命名：设计标识 `tianque-*`、内部规范 key（`omp`、`pi`…）、CCGUI 迁移别名 `cli-*`（只存在于识别层，不进 `sessions.json`）
 - `cli-*` 旧会话默认接管（无开关）；与其他插件路由冲突时在配置页提示，不静默跳过
 - 通用 ACP provider：模型、effort、plan/build、权限、文本/思考、usage/context（opencode 与 legacy agent 共用）
+- ACP 健壮性：prompt / promptOnce 连续 120 秒无任何事件即中止并报错（上游重试不再让 DSH 干等，`stallTimeoutMs` 可配）；会话被其它客户端占用时重试一次并给出可操作提示；`session/resume` 不支持时按 `loadSession` 能力回退 `session/load`；压缩摘要 / 标题等辅助请求用独立临时会话执行
+- ACP usage 兼容标准字段（`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`）与 OpenCode 旧字段，推理与缓存 token 不丢
+- 连接自检：配置页「测试连接」拉起一次后端读模型目录，直接给出模型数或失败原因（命令不存在 / 未登录 / 握手超时），不发送对话；模型发现失败原因进诊断包，不再静默空目录
+- ACP usage 兼容标准字段（`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`）与 OpenCode 旧字段，Codex 的推理与缓存 token 不再被丢掉
+- 模型发现失败留痕：失败原因进诊断包（`modelDiscoveryErrors`）与事件日志，不再静默留下空目录
 - OpenCode 模型上下文窗口：ACP 只给 id/name，宿主从 `~/.cache/opencode/models.json`（models.dev 缓存）与 `~/.config/opencode/opencode.json` 的 `provider.<id>.models.<id>.limit.context` 补齐，供 DSH 计算压缩预算；也可用 `opencode.contextWindows`（模型 id → 窗口）显式覆盖。三个来源都没有该模型时会退回「无窗口」，切换模型时的压缩会直接失败，需要补 opencode 侧 `limit.context`
 - OMP RPC-ui：模型、thinking、plan 命令、权限、文本/思考、usage/context
 - 会话后端 sidecar：首次回复后钉住后端，切换请求降级为一次性提示并继续使用已绑定后端；`sessions.json` 启动自愈
 - DSH 工具桥：ACP 后端走 `mcpServers`（按 agentCapabilities 校验），OMP 走后端原生宿主工具通道（`set_host_tools`），工具集随步骤变化可热更新
 - DSH Goal / Computer Use 透传：默认 allow 包含 `get_goal` / `create_goal` / `update_goal` / `cua_run_code` / `cua`；`tool:goal`、`computer-use:dsh-cua` 两段 DSH 提示词说明附在宿主工具描述后下发给外部模型；goal 自动续跑提示（`source.kind === 'goal'`）照常进入后端；CUA 截图与用户上传的图片按 attachment 引用读出并转成后端可消费的图片块；OMP 模型 `input` 模态映射给 DSH（支持图片的模型才放行 CUA 截图）
 - OMP 控制台模型管理：模型页展示 `models.yml` 与可用模型的并集（已配置未启用的模型也能看到并启用）；新增模型自动追加进 `enabledModels`；配置或目录变化后立即刷新 DSH 模型目录缓存
+- OMP 控制台模型编辑：模型详情可改显示名 / 上下文窗口 / 最大输出 / 推理开关 / 思考档位（`thinking.levels` 与默认档位，展示 OMP 实测档位可一键套用）；原地 `updateModel` 保留未编辑字段；「获取上游模型」解析 `context_length` / `max_output_tokens` / `input_modalities` 等字段，差异页预填上下文并在应用时写入 `models.yml`；各动作（获取 / 添加 / 删除 / 保存 / 应用差异）有独立加载态
 - DSH 用户/项目指令（AGENTS.md 一类）随首轮与变更时透传给后端，后端模型能看到用户自己写的规则
 - DSH skill catalog 注入；外部模型通过 DSH `skill` / `dsh_skill` 加载技能
 - CCGUI 旧会话恢复：接管 7 个 `cli-*` 会话并从 replayState 恢复后端会话（别名与设计标识归一化对齐）

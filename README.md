@@ -6,7 +6,7 @@
 
 ## 中文
 
-为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计；模型、思考档位、Plan 模式与权限请求在两侧互通，并支持后端会话导入、后端版本与更新检查及独立配置控制台。
+为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计；模型、思考档位、Plan 模式与权限请求在两侧互通，并支持后端会话导入、后端版本与更新检查、连接自检及独立配置控制台。
 
 ![插件设置 · OMP 后端：可执行文件、工作目录、版本与更新、后端会话导入](dsh-market/screenshots/settings-omp.jpg)
 
@@ -17,10 +17,10 @@
 ![会话输入框：后端徽标、模型选择与底部统计（轮次/步数、token、缓存命中、上下文占用）](dsh-market/screenshots/composer-stats.png)
 
 - 每个会话绑定一个后端，首次回复后固定，避免中途串台。
-- 配置页可查看后端版本、检查更新，并管理 OMP / OpenCode 的会话。
+- 配置页可查看后端版本、检查更新、测试连接，并管理 OMP / OpenCode 的会话。
 - 打开既有后端会话时导入尾部历史，DSH 侧不再是空白会话。
 
-当前版本 `0.0.9` beta，验证环境为 DSH `0.2.3-alpha.4`、OMP `19.4.0`、OpenCode `2.4.1`。
+当前版本 `0.1.0`，验证环境为 DSH `0.2.3-alpha.4`、OMP `19.8.6`、OpenCode `2.4.1`。
 
 ### 安装
 
@@ -46,7 +46,7 @@ dsh plugin --profile <name> add ./dsh-tianque-backend-bridge-0.0.10.tgz
 
 ## English
 
-Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP): pick a fixed backend per session — `DSH Native`, `OMP` (`omp --mode rpc-ui`) or `OpenCode` (`opencode acp`) — while keeping the native DSH conversation UI, model picker, permission prompts and status bar; models, thinking effort, plan mode and permission requests stay in sync on both sides, with backend session import, version and update checks, and a dedicated settings console.
+Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP): pick a fixed backend per session — `DSH Native`, `OMP` (`omp --mode rpc-ui`) or `OpenCode` (`opencode acp`) — while keeping the native DSH conversation UI, model picker, permission prompts and status bar; models, thinking effort, plan mode and permission requests stay in sync on both sides, with backend session import, version and update checks, a connection self-test, and a dedicated settings console.
 
 ![Plugin settings · OMP backend: executable, working directory, version and updates, backend session import](dsh-market/screenshots/settings-omp.jpg)
 
@@ -57,10 +57,10 @@ Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP): pick a fi
 ![Session composer: backend badge, model picker and bottom stats (rounds/steps, tokens, cache hit, context)](dsh-market/screenshots/composer-stats.png)
 
 - Each session is bound to one backend and stays there after its first assistant reply.
-- The settings page shows backend versions, checks for updates and manages OMP / OpenCode sessions.
+- The settings page shows backend versions, checks for updates, tests connectivity and manages OMP / OpenCode sessions.
 - Opening an existing backend session imports its recent history, so the DSH side is no longer blank.
 
-Version `0.0.9` beta. Verified with DSH `0.2.3-alpha.4`, OMP `19.4.0` and OpenCode `2.4.1`.
+Version `0.1.0`. Verified with DSH `0.2.3-alpha.4`, OMP `19.8.6` and OpenCode `2.4.1`.
 
 ### Install
 

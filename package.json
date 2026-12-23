@@ -1,6 +1,6 @@
 {
   "name": "dsh-tianque-backend-bridge",
-  "version": "0.0.11",
+  "version": "0.1.0",
   "description": "Bind DSH sessions to external agent backends (Oh My Pi, OpenCode/ACP) while keeping the native DSH UI; models, thinking effort, plan mode and permission requests stay in sync on both sides.",
   "license": "MIT",
   "author": "GanAHE",

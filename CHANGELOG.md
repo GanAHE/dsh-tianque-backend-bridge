@@ -2,7 +2,8 @@
 
 本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
 
-## Unreleased
+## 0.1.0 — 2026-12-23
+
 
 ### 修复：OMP 模型「已存在但不可用」——模型页藏掉了未启用模型，新增模型也不会进 enabledModels
 
@@ -257,6 +258,109 @@
   但已在 assistant 回复之前消费过，按无状态规则不再重发（插件重载也不重发）。
 - 新增 `test/skill-invocation.test.mjs`：注入收集、忽略普通/catalog/plugin 来源、
   去重保序、忽略已消费注入、stream 集成验证首次注入且后续步骤不重发，共 6 条。
+
+
+### 修复：OMP 高级设置把数组 / 对象配置渲染成普通文本框
+
+- 现象：高级页里 `enabledModels`、`modelRoles`、`modelPresets` 等 `type=array/record` 的项输入框是空的；失焦或输入会把字符串写回数组/对象键，`omp config set` 校验失败。
+- 根因：`ConfigControl` 只实现了 boolean / number / enum / 普通文本，没有按 `entry.type` 处理 array 与 record（与 CHANGELOG 原先描述的「数组与对象 JSON textarea」不一致）。
+- 修复：新增 `JsonConfigControl`，数组 / record 用 JSON 文本框编辑，应用前先 `JSON.parse` 并校验顶层类型（数组必须是数组、record 必须是非数组对象）；解析或类型错误只在控件内报错、不调用宿主写配置；保存成功后回显格式化 JSON。另修正数字输入清空时被当成 `0` 写回、文本失焦时无条件写入的问题。
+- 新增 `ENUM_OPTIONS.defaultThinkingLevel` 的 `auto` 选项；未知枚举值会自动补显当前值，避免现有配置在选择器里隐身。
+- 涉及文件：`src/client/omp-tabs.tsx`。
+
+### 修复：凭据脱敏误伤 token 计数与 secrets 开关
+
+- 现象：高级页里 `composer.tokenRate`、`compaction.keepRecentTokens`、`memories.*TokenLimit` 等数字/布尔项显示为「已配置（不回显）」，`secrets.enabled` 也无法查看/修改。
+- 根因：`SECRET_KEY` 用 `token|secret|...` 子串匹配任意键名，且不看值的类型，把所有含 Token 的上下文预算键和 `secrets.enabled` 开关都当成凭据。
+- 修复：只认以敏感词结尾的键（`token` / `secret` / `apiKey` / `password` / `cookie` / `credential(s)`），并跳过 boolean / number / enum 类型；真正的字符串凭据（`auth.broker.token` 等）与含凭据的 record（`images.urls.credentials`）继续脱敏，写回缓存也不回显。新增测试覆盖 token 计数可编辑、`secrets.enabled` 可读写、`auth.broker.token` / `images.urls.credentials` 仍脱敏。
+- 涉及文件：`src/host/omp-config.ts`、`test/omp-config.test.mjs`。
+
+### 修复：OMP 角色页保存思考档位报「未知的 OMP 配置键：modelRoleEfforts」
+
+- 现象：角色页点击思考档位并保存，顶部报错 `未知的 OMP 配置键：modelRoleEfforts`。
+- 根因：OMP 19.8 的 `omp config list --json` 里没有 `modelRoleEfforts` 这个键；每个角色的档位直接编码在 `modelRoles` 选择器值末尾（如 `laptop/deepseek-v4.1-flash-1017:max`）。此前角色页把档位当独立配置写入，必然被 `omp config set` 拒绝；而且带 `:max` 后缀的现有角色值也无法在模型下拉里正确选中。
+- 修复：新增 `splitRoleSelector` / `joinRoleSelector` / `applyRoleDrafts`，从 `modelRoles` 的值里拆出模型与 `:档位` 后缀供页面回显；保存时只写 `modelRoles`，把四个页面角色的模型与档位合成 `provider/model[:effort]`，并原样保留 judge/advisor/memory 等页面外角色。模型 id 本身以 `:max` 结尾时按字面模型处理，不清空已有后缀。
+- 涉及文件：`src/shared/omp-roles.ts`、`src/client/omp-tabs.tsx`、`src/client/omp-console.tsx`；新增 `test/omp-roles.test.mjs`。
+
+### 修复：从 OMP 会话「打开」后落进未分组，工作目录已有对应 Workspace 也不归属
+
+- 现象：从 OMP 会话列表点「打开」，新建的 DSH 会话进入「未分组」，而 `Tianque3DGraph` 等目录的 Workspace 分组明明存在。
+- 根因：`openEntry` 把 `uiWorkspace.connectWorkspace` 解构成局部函数 `connect` 后单独调用，丢失了 `this`；`UiWorkspaceService.connectWorkspace` 内部访问 `this.connectBlank` 抛 TypeError，被 catch 后走了 `sessions.create({ cwd })` 的兜底路径，所以只带 cwd、没有 Workspace 成员关系。
+- 修复：始终以 `uiWorkspace.connectWorkspace(workspaceId)` 方法形式调用；目录没有匹配的 Workspace 时，先用 `workspaces.create({ path })` 创建（或幂等取回）该目录的 Workspace 再连接；路径归一化统一斜杠并让盘符 / UNC 路径在浏览器没有 `process` 时也按 Windows 规则忽略大小写。创建或连接失败才回退原 `sessions.create` 路径。
+- 涉及文件：`src/client/index.tsx`。
+
+### 优化：OMP 模型页补加载态、可编辑思考档位，并在“获取上游模型”时自动带入上下文
+
+- 加载态：获取模型 / 获取上游模型 / 添加 / 删除 / 保存字段 / 保存 apiKey / 应用差异
+  全部改为按钮内旋转圈 + “获取中… / 保存中… / 删除中…”文案，并按动作各自禁用，
+  不再共用一个 busy 让所有按钮一起转；差异审阅的「确认应用」也不会再只靠禁止点击暗示进度。
+- 思考档位：模型详情新增「思考档位」编辑器（minimal/low/medium/high/xhigh/max 多选 +
+  默认档位），写入 models.yml 的 `thinking: { mode: effort, levels, defaultLevel }`；
+  同时展示 OMP 实测可用档位（`get_available_models` 的 thinking.efforts），一键套用。
+- 上下文自动带入：`ompProviders upstream` 现在解析上游 `/models` 的常见字段
+  （`context_length` / `context_window` / `max_model_len` / `max_input_tokens` /
+  `limits.context` / `top_provider.context_length`，输出上限同理，
+  `input_modalities` 等模态字段），随上游模型列表返回 `meta`；差异审阅里的新增行
+  显示并预填上下文与输出上限，应用时一并写进 models.yml。上游不给这些字段的网关
+  （如当前 laptop 中转）保持留空，可在差异页手填。
+- 模型编辑不再「先删再加」：新增 `updateModel` 操作按字段原地更新，保留 `compat` /
+  `input` 等未编辑字段（旧实现对已存在模型改显示名/窗口会把整条记录重写掉）。
+  显式传 `null` / 空串 / 空数组表示删除该字段；数字字段校验为正整数，档位与模态白名单校验。
+- 模型列表新增“思考档位”列；渠道页模型 chip 显示上下文窗口摘要，tooltip 带显示名、窗口与档位。
+- OMP 设置控制台标题栏显示插件版本（`v0.1.0`），与插件设置页共用
+  `src/client/version.ts` 的构建期注入版本。
+- 涉及文件：`src/shared/control.ts`、`src/shared/console-models.ts`、`src/host/omp-models.ts`、
+  `src/host/control.ts`、`src/host/omp-console.ts`、`src/client/omp-ui.tsx`、
+  `src/client/omp-console.tsx`、`src/client/omp-tabs.tsx`、`src/client/version.ts`；
+  测试补 `test/omp-providers.test.mjs`（上游元数据、addModel 档位/模态、updateModel 原地更新与字段删除）、
+  `test/console-models.test.mjs`（档位/输出上限合并）、`test/control-endpoint.test.mjs`（updateModel 属写操作）。
+
+### 修复：OMP provider 改名后旧模型选择器让「切换模型 / 上下文压缩」整轮失败
+
+- 现象：切换模型时报
+  `Cannot switch to cli-omp/tianque-local-ai/...: context compaction failed: Model not found: AIFramware/qwen4-35b-a3b-abliterated-df2-256k`。
+- 根因：OMP 的 `AIFramware` provider 改名为 `tianque-local-ai` 后，DSH 会话头与
+  `sessions.json` 绑定里仍是旧选择器。OMP 的 `set_model` 按 `provider/modelId` 精确匹配
+  `enabledModels` 目录，回 `Model not found`；压缩/标题等辅助请求带着同一个旧选择器，
+  在切换模型前先跑，于是压缩失败把切换也一起打断。桥接原样透传旧选择器，没有任何修复。
+- 修复：
+  - 新增 `healModelSelector`（`src/host/backend/model-alias.ts`）：选择器仍在目录 → 原样；
+    provider 段仍在（模型确实不存在）→ 原样，让后端报准确错误；provider 段已消失且 id
+    段在当前目录唯一 → 映射到新 `provider/id`；多候选 / 空目录 / 无 provider 段 → 原样。
+  - `resolveModel` 用修复后的选择器查找上下文窗口，并回报修复后的 id（DSH 用它比较
+    窗口、决定压缩），避免「按不存在的模型算窗口」。
+  - 主请求在 `providerFor` 前修复选择器，`setModel` 成功后把修复值写回绑定，旧会话
+    下一次请求即自愈。
+  - 辅助请求（压缩摘要 / 标题）修复后仍不在目录时丢掉模型覆盖，让 OMP 用当前模型；
+    `promptOnce` 对 `set_model` 被拒也降级继续，摘要不再导致整轮失败。
+  - `OmpRpcClient.setModel` 在 `Model not found` 时按 `get_available_models` 修一次再重试，
+    并记录 `model selector remapped` 日志；`OmpBackendProvider.setModel` 记录真正生效的模型。
+  - `BackendRegistry.ensureModels`：目录为空（冷启动）时等一次发现，已有目录立即返回；
+    空目录按 TTL 负缓存，避免「后端确实没有模型」时每次解析都起发现进程。
+- 测试：新增 `test/model-alias.test.mjs`、`test/stale-model-heal.test.mjs`（主请求自愈并写回绑定、
+  忽略切换时用绑定模型、resolveModel 窗口、辅助请求修复/降级）；`test/omp-integration.test.mjs`
+  补 `set_model` 拒绝未知模型、改名重试、不可修复时仍明确失败、`promptOnce` 降级；
+  `test/model-cache.test.mjs` 补 `ensureModels` 冷启动与空目录负缓存。
+
+### 修复：OMP provider 改名后旧模型选择器让「切换模型 / 上下文压缩」整轮失败
+
+- 现象：`Cannot switch to cli-omp/tianque-local-ai/…: context compaction failed: Model not found: AIFramware/…`。
+- 根因：上游 provider 从 `AIFramware` 改名 `tianque-local-ai` 后，DSH 会话绑定与压缩辅助请求仍带旧选择器；OMP `set_model` 精确匹配 `provider/modelId`，辅助请求也带旧模型，于是整轮切换失败。
+- 修复：新增 `healModelSelector`（provider 消失且 bare model 唯一命中才映射，provider 仍在但模型缺失不乱猜）；`BackendRegistry.ensureModels` 冷启动等待一次发现、空目录按 TTL 负缓存；主请求在路由前修复选择器并写回 `sessions.json`；辅助请求优先沿用会话绑定模型、其次让 OMP 默认选择；`setModel` 遇 `Model not found` 自动重新发现并重试；OMP 辅助请求被拒时降级继续。
+- 涉及文件：`src/host/backend/model-alias.ts`、`registry.ts`、`adapter.ts`、`backends/omp-provider.ts`、`backends/omp-rpc-client.ts`；新增 `test/model-alias.test.mjs`、`test/stale-model-heal.test.mjs`。
+
+### 修复：ACP 后端（OpenCode 等）静默挂起、用量丢字段与辅助请求不可用
+
+- 静默看门狗：上游网关报错时适配器会内部重试数分钟，DSH 侧原先跟着干等。现在 prompt / promptOnce 连续 120 秒没有任何事件即取消本轮并给出可读失败（`stallTimeoutMs` 可配，0 关闭）；正常长回合持续流式输出思考/工具事件，不会误杀。
+- 会话锁：resume 撞「session in use by another client」时等 1.5 秒重试一次，仍占用则提示先在对端关闭会话；`session/load` 回退只针对「不支持 resume」，业务错误不再被换个方法重试并覆盖提示。
+- 用量兼容：同时读 ACP 标准字段（`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`）与 OpenCode 旧字段，推理与缓存 token 不再丢失。
+- 辅助请求：新增 ACP `promptOnce`，压缩摘要 / 标题用独立临时会话执行并流式返回文本，不再报 `UNSUPPORTED_OPTION`。
+- 能力声明：撤回没有 handler 的 `elicitation.form` 客户端能力，避免 agent 的请求落到 method-not-found。
+- 连接自检：新增 `probe` 控制动作与配置页「测试连接」，拉起一次后端读模型目录，返回模型数或失败原因（未注册 / 未登录 / 超时），不发送对话。
+- 版本探测：npx / bunx 等启动器不再探 `--version`（那是包管理器版本），改用参数里的固定版本；未配包名时明确提示。
+- 模型发现失败留痕：`BackendRegistry.modelDiscoveryErrors()` 进诊断包与事件日志，不再静默留下空目录。
+- OpenCode 上下文窗口覆盖现在可在配置页编辑（此前只有 host 配置项，UI 写不进去）；JSON 编辑器带本地草稿与正整数校验。
+- 涉及文件：`src/host/backends/acp-provider.ts`、`src/host/backend/registry.ts`、`src/host/control.ts`、`src/host/tooling.ts`、`src/shared/control.ts`、`src/client/index.tsx`；扩展 `test/acp-integration.test.mjs`、`test/tooling.test.mjs`、`test/model-cache.test.mjs`、`test/control-endpoint.test.mjs`。
 
 ## 0.0.11 — 2026-12-17
 
