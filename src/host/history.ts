@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { BACKEND_LABELS, designRouteOf, type BackendId } from '../shared/routes.js'
 import { bridgeNotice } from './backend/notice.js'
-import { isInjectedUserText } from './session-catalog.js'
+import { findCodexSessionFile, isInjectedUserText } from './session-catalog.js'
 
 /**
  * 后端会话历史导入。
@@ -39,6 +39,8 @@ export interface HistoryImportOptions {
   ompSessionsDir?: string
   /** OpenCode 数据目录（默认 ~/.local/share/opencode）。 */
   opencodeDataDir?: string
+  /** Codex home directory (future JSONL importer; currently used for a clear note). */
+  codexHomeDir?: string
 }
 
 export interface HistoryImportResult {
@@ -55,6 +57,10 @@ const MAX_TOTAL_CHARS = 120_000
 
 function defaultOpenCodeDataDir(): string {
   return join(homedir(), '.local', 'share', 'opencode')
+}
+
+function defaultCodexHomeDir(): string {
+  return join(homedir(), '.codex')
 }
 
 /** 只读文件尾部若干字节并切行（首行可能被截断，丢弃）。 */
@@ -132,6 +138,52 @@ export async function readOmpHistory(file: string): Promise<HistoryEntry[]> {
       text,
       ...(typeof record.model === 'string' && record.model !== '' ? { model: record.model } : {}),
     })
+  }
+  return tailWithinBudget(entries)
+}
+
+interface CodexRecord {
+  type?: string
+  payload?: {
+    type?: string
+    role?: string
+    model?: string
+    content?: Array<{ type?: string; text?: string }>
+  }
+}
+
+/**
+ * Codex rollout（jsonl）→ 历史消息。
+ *
+ * 只取 `response_item` 里的 message：用户是 `input_text`，助手是 `output_text`；
+ * reasoning / custom_tool_call / token_usage 等记录不是对话文本，跳过。
+ * AGENTS.md、environment_context 一类注入内容同样跳过（与 OMP 一致）。
+ */
+export async function readCodexHistory(file: string): Promise<HistoryEntry[]> {
+  const lines = await readTailLines(file, TAIL_BYTES)
+  const entries: HistoryEntry[] = []
+  let model: string | undefined
+  for (const line of lines) {
+    if (!line.includes('"response_item"') && !line.includes('"model"')) continue
+    let record: CodexRecord
+    try {
+      record = JSON.parse(line) as CodexRecord
+    } catch {
+      continue
+    }
+    const payload = record.payload
+    if (typeof payload?.model === 'string' && payload.model !== '') model = payload.model
+    if (record.type !== 'response_item' || payload?.type !== 'message') continue
+    const role = payload.role
+    if (role !== 'user' && role !== 'assistant') continue
+    const wanted = role === 'user' ? 'input_text' : 'output_text'
+    const text = normalizeText((payload.content ?? [])
+      .filter(block => typeof block.text === 'string' && (block.type === wanted || block.type === 'text'))
+      .map(block => block.text as string)
+      .join('\n'))
+    if (text === '') continue
+    if (role === 'user' && isInjectedUserText(text)) continue
+    entries.push({ role, text, ...(model === undefined ? {} : { model }) })
   }
   return tailWithinBudget(entries)
 }
@@ -245,7 +297,7 @@ export async function importBackendHistory(
   target: HistoryImportTarget,
   options: HistoryImportOptions = {},
 ): Promise<HistoryImportResult> {
-  if (target.backend !== 'omp' && target.backend !== 'opencode') return { messages: 0 }
+  if (target.backend !== 'omp' && target.backend !== 'opencode' && target.backend !== 'codex') return { messages: 0 }
   const session = await waitForSession(ctx, target.dshSessionId)
   if (session === undefined) return { messages: 0, note: '目标 DSH 会话不在内存中，未导入历史' }
   // 已有消息的会话不重复导入（同一后端会话可能被接管多次）。
@@ -259,9 +311,18 @@ export async function importBackendHistory(
     note = '缺少 OMP 会话文件路径'
   } else {
     try {
-      entries = target.backend === 'omp'
-        ? await readOmpHistory(target.file as string)
-        : await readOpenCodeHistory(options.opencodeDataDir ?? defaultOpenCodeDataDir(), target.backendSessionId)
+      if (target.backend === 'omp') {
+        entries = await readOmpHistory(target.file as string)
+      } else if (target.backend === 'codex') {
+        // 列表给了文件路径就直接用；旧绑定/手工预绑定没有路径时按 id 找 rollout。
+        const file = target.file !== undefined && target.file !== ''
+          ? target.file
+          : await findCodexSessionFile(options.codexHomeDir ?? defaultCodexHomeDir(), target.backendSessionId)
+        if (file === undefined) note = '未找到 Codex 会话文件（rollout）'
+        else entries = await readCodexHistory(file)
+      } else {
+        entries = await readOpenCodeHistory(options.opencodeDataDir ?? defaultOpenCodeDataDir(), target.backendSessionId)
+      }
     } catch (error) {
       note = `读取后端历史失败：${error instanceof Error ? error.message : String(error)}`
     }

@@ -32,3 +32,4 @@ The backend adapters and session migration were informed by these projects:
 - DeepSeek Harness — https://github.com/deepseek-ai/deepseek-harness
 - Oh My Pi — https://omp.sh
 - OpenCode — https://opencode.ai
+- OpenAI 标识（用于 Codex 后端图标）— 路径取自 simple-icons（CC0），https://simpleicons.org ；商标归 OpenAI 所有，仅用于标识该后端

@@ -186,3 +186,92 @@ test('OpenCode history reads text parts in message order', async () => {
   }
 })
 
+// ---- Codex rollout 历史导入 ----
+
+import { mkdir } from 'node:fs/promises'
+import { readCodexHistory } from '../lib/types/host/history.js'
+
+const CODEX_ID = '01a29ba6-6747-7370-bf4c-d21052210b6c'
+
+function codexMessage(role, text) {
+  return {
+    type: 'response_item',
+    payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+  }
+}
+
+async function makeCodexFixture(lines) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-history-'))
+  const day = join(root, 'sessions', '2026', '12', '22')
+  await mkdir(day, { recursive: true })
+  const file = join(day, `rollout-2026-12-22T10-48-23-${CODEX_ID}.jsonl`)
+  await writeFile(file, lines.map(line => JSON.stringify(line)).join('\n'))
+  return { root, file }
+}
+
+test('Codex history keeps user/assistant text and drops reasoning, tools and injected context', async () => {
+  const { root, file } = await makeCodexFixture([
+    { type: 'session_meta', payload: { id: CODEX_ID, cwd: 'D:\\Code\\Demo' } },
+    { type: 'turn_context', payload: { model: 'gpt-5-codex' } },
+    codexMessage('user', '# AGENTS.md instructions for D:\\Code\\Demo'),
+    codexMessage('user', '<environment_context>cwd</environment_context>'),
+    codexMessage('user', '第一个问题'),
+    { type: 'response_item', payload: { type: 'reasoning', summary: [] } },
+    { type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', arguments: '{}' } },
+    { type: 'response_item', payload: { type: 'custom_tool_call_output', output: '工具输出' } },
+    codexMessage('assistant', '第一个回答'),
+    { type: 'token_usage_record', payload: { model: 'gpt-5-codex', usage: { input_tokens: 10 } } },
+  ])
+  try {
+    const entries = await readCodexHistory(file)
+    assert.deepEqual(entries.map(entry => [entry.role, entry.text]), [
+      ['user', '第一个问题'],
+      ['assistant', '第一个回答'],
+    ])
+    assert.equal(entries[0].model, 'gpt-5-codex')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('importBackendHistory writes Codex history into the DSH session and finds the rollout by id', async () => {
+  const { root } = await makeCodexFixture([
+    { type: 'session_meta', payload: { id: CODEX_ID, cwd: 'D:\\Code\\Demo' } },
+    codexMessage('user', '问题'),
+    codexMessage('assistant', '回答'),
+  ])
+  try {
+    const session = fakeSession()
+    const result = await importBackendHistory(
+      fakeContext(session),
+      { dshSessionId: 'session-codex', backend: 'codex', backendSessionId: CODEX_ID, title: '渲染修复' },
+      { codexHomeDir: root },
+    )
+    assert.equal(result.messages, 2)
+    assert.equal(result.note, undefined)
+    const texts = session.events
+      .filter(event => event.type === 'user/message' || event.type === 'assistant/message')
+      .map(event => JSON.stringify(event.data))
+    assert.ok(texts.some(text => text.includes('问题')))
+    assert.ok(texts.some(text => text.includes('回答')))
+    assert.ok(texts[0].includes('Codex'), 'header notice should name the backend')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Codex history import reports a missing rollout instead of silently importing nothing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-missing-'))
+  try {
+    const session = fakeSession()
+    const result = await importBackendHistory(
+      fakeContext(session),
+      { dshSessionId: 'session-codex', backend: 'codex', backendSessionId: CODEX_ID },
+      { codexHomeDir: root },
+    )
+    assert.equal(result.messages, 0)
+    assert.match(result.note, /未找到 Codex 会话文件/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

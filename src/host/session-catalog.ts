@@ -1,4 +1,4 @@
-import { open, readdir, stat, unlink } from 'node:fs/promises'
+import { open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import type { ControlDeleteResult, ControlSessionEntry, ControlSessionList } from '../shared/control.js'
@@ -10,6 +10,8 @@ export interface SessionCatalogOptions {
   ompSessionsDir?: string
   /** OpenCode 数据目录（默认 ~/.local/share/opencode），可配置覆盖。 */
   opencodeDataDir?: string
+  /** Codex home directory (default `~/.codex`). */
+  codexHomeDir?: string
   /**
    * DSH 会话是否仍存活（内存态 store 判定）。已 released 的会话不再回报
    * `dshSessionId`，前端据此只给「打开」而不是会失败的「跳转」。
@@ -24,6 +26,10 @@ function defaultOmpSessionsDir(): string {
 function defaultOpenCodeDataDir(): string {
   // OpenCode 使用 XDG 风格数据目录（Windows 上同样是 ~/.local/share/opencode）。
   return join(homedir(), '.local', 'share', 'opencode')
+}
+
+function defaultCodexHomeDir(): string {
+  return join(homedir(), '.codex')
 }
 
 /** OMP 会话文件名形如 `2026-12-02T07-59-17-143Z_<uuid>.jsonl`。 */
@@ -206,6 +212,162 @@ async function listOpenCodeSessions(options: SessionCatalogOptions): Promise<Con
   }
 }
 
+interface CodexSessionIndexRow { id?: string; thread_name?: string; updated_at?: string }
+
+/** rollout 文件名末尾的 uuid 才是会话 id（fork 文件名里还带着父会话 id）。 */
+const CODEX_ROLLOUT_ID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+
+/** 只扫 `sessions/YYYY/MM/DD`，避免把 Codex 其它数据目录当日程读。 */
+async function codexRolloutFiles(root: string): Promise<string[]> {
+  const base = join(root, 'sessions')
+  const found: string[] = []
+  let years: string[]
+  try {
+    years = await readdir(base)
+  } catch {
+    return found
+  }
+  for (const year of years) {
+    if (!/^\d{4}$/.test(year)) continue
+    let months: string[]
+    try {
+      months = await readdir(join(base, year))
+    } catch {
+      continue
+    }
+    for (const month of months) {
+      if (!/^\d{2}$/.test(month)) continue
+      let days: string[]
+      try {
+        days = await readdir(join(base, year, month))
+      } catch {
+        continue
+      }
+      for (const day of days) {
+        if (!/^\d{2}$/.test(day)) continue
+        let names: string[]
+        try {
+          names = await readdir(join(base, year, month, day))
+        } catch {
+          continue
+        }
+        for (const name of names) {
+          if (CODEX_ROLLOUT_ID.test(name)) found.push(join(base, year, month, day, name))
+        }
+      }
+    }
+  }
+  return found
+}
+
+/** 按会话 id 找 rollout 文件（历史导入 / 删除都用它）。 */
+export async function findCodexSessionFile(root: string, sessionId: string): Promise<string | undefined> {
+  const files = await codexRolloutFiles(root)
+  return files.find(file => CODEX_ROLLOUT_ID.exec(file)?.[1] === sessionId)
+}
+
+/** 从会话头部取 cwd / 模型 / 首条真实用户消息（标题兜底）。 */
+function codexHeadInfo(lines: string[]): { cwd?: string; model?: string; title: string } {
+  let cwd: string | undefined
+  let model: string | undefined
+  let title = ''
+  for (const line of lines) {
+    if (cwd === undefined && line.includes('"session_meta"')) {
+      try {
+        const parsed = JSON.parse(line) as { payload?: { cwd?: string } }
+        if (typeof parsed.payload?.cwd === 'string' && parsed.payload.cwd !== '') cwd = parsed.payload.cwd
+      } catch {
+        // 头部损坏时继续用后续记录。
+      }
+    }
+    if (model === undefined) {
+      const matched = /"model"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(line)
+      if (matched?.[1] !== undefined && matched[1] !== '') model = matched[1]
+    }
+    if (title === '' && line.includes('"response_item"') && line.includes('"user"')) {
+      try {
+        const parsed = JSON.parse(line) as { payload?: { type?: string; role?: string; content?: Array<{ type?: string; text?: string }> } }
+        const payload = parsed.payload
+        if (payload?.type === 'message' && payload.role === 'user') {
+          const text = (payload.content ?? [])
+            .filter(block => typeof block.text === 'string' && (block.type === 'input_text' || block.type === 'text'))
+            .map(block => block.text as string)
+            .join(' ')
+          if (text.trim() !== '' && !isInjectedUserText(text)) title = trimTitle(text)
+        }
+      } catch {
+        // 单行损坏忽略。
+      }
+    }
+    if (cwd !== undefined && model !== undefined && title !== '') break
+  }
+  return { ...(cwd === undefined ? {} : { cwd }), ...(model === undefined ? {} : { model }), title }
+}
+
+/**
+ * Codex 会话目录：`session_index.jsonl` 给标题与时间，rollout 文件给 cwd / 模型 / 文件路径。
+ * 索引缺失（旧版 CLI）时直接按 rollout 文件枚举，不再报「索引不可用」。
+ */
+async function listCodexSessions(options: SessionCatalogOptions): Promise<ControlSessionList> {
+  const root = options.codexHomeDir ?? defaultCodexHomeDir()
+  const files = await codexRolloutFiles(root)
+  const byId = new Map<string, string>()
+  for (const file of files) {
+    const id = CODEX_ROLLOUT_ID.exec(file)?.[1]
+    if (id !== undefined) byId.set(id, file)
+  }
+  const index = new Map<string, CodexSessionIndexRow>()
+  try {
+    const text = await readFile(join(root, 'session_index.jsonl'), 'utf8')
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim() === '') continue
+      try {
+        const row = JSON.parse(line) as CodexSessionIndexRow
+        if (typeof row.id === 'string' && row.id !== '') index.set(row.id, row)
+      } catch {
+        // 单行损坏忽略。
+      }
+    }
+  } catch {
+    // 没有索引也能用 rollout 文件列表。
+  }
+  const ids = [...new Set([...byId.keys(), ...index.keys()])]
+  if (ids.length === 0) {
+    return { backend: 'codex', sessions: [], error: `未找到 Codex 会话（${join(root, 'sessions')}）` }
+  }
+  const sessions: ControlSessionEntry[] = []
+  for (const id of ids) {
+    const file = byId.get(id)
+    const row = index.get(id)
+    let cwd: string | undefined
+    let model: string | undefined
+    let title = typeof row?.thread_name === 'string' ? row.thread_name : ''
+    let updatedAt = typeof row?.updated_at === 'string' ? row.updated_at : undefined
+    if (file !== undefined) {
+      try {
+        const head = codexHeadInfo(await readHeadLines(file, 64 * 1024))
+        cwd = head.cwd
+        model = head.model
+        if (title === '') title = head.title
+        // 文件 mtime 才是最近活动时间（索引可能滞后）。
+        updatedAt = (await stat(file)).mtime.toISOString()
+      } catch {
+        // 文件读失败仍列出条目。
+      }
+    }
+    sessions.push({
+      backendSessionId: id,
+      title,
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+      ...(model === undefined ? {} : { model }),
+      ...(file === undefined ? {} : { file }),
+    })
+  }
+  sessions.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+  return { backend: 'codex', sessions: sessions.slice(0, 200) }
+}
+
 export class BackendSessionCatalog {
   constructor(
     private readonly store: BackendSessionStore,
@@ -218,6 +380,8 @@ export class BackendSessionCatalog {
       ? await listOmpSessions(this.options)
       : backend === 'opencode'
         ? await listOpenCodeSessions(this.options)
+        : backend === 'codex'
+          ? await listCodexSessions(this.options)
         : { backend, sessions: [] as ControlSessionEntry[] }
     // 合并 sessions.json 绑定：标出已绑定 DSH 会话的后端会话。
     const bindings = this.store.list()
@@ -244,6 +408,28 @@ export class BackendSessionCatalog {
       const entry = list.sessions.find(session => session.backendSessionId === backendSessionId)
       if (entry?.file !== undefined) {
         await unlink(entry.file).then(() => { backendDeleted = true }).catch(() => undefined)
+      }
+    } else if (backend === 'codex') {
+      const root = this.options.codexHomeDir ?? defaultCodexHomeDir()
+      const file = await findCodexSessionFile(root, backendSessionId)
+      if (file !== undefined) {
+        await unlink(file).then(() => { backendDeleted = true }).catch(() => undefined)
+      }
+      // 索引里残留的行会让会话列表继续显示已删会话，一并清掉。
+      const indexPath = join(root, 'session_index.jsonl')
+      try {
+        const text = await readFile(indexPath, 'utf8')
+        const kept = text.split(/\r?\n/).filter(line => {
+          if (line.trim() === '') return false
+          try {
+            return (JSON.parse(line) as CodexSessionIndexRow).id !== backendSessionId
+          } catch {
+            return true
+          }
+        })
+        await writeFile(indexPath, kept.length === 0 ? '' : `${kept.join('\n')}\n`, 'utf8')
+      } catch {
+        // 索引不存在或不可写：rollout 已删即可。
       }
     } else if (backend === 'opencode') {
       const dbPath = join(this.options.opencodeDataDir ?? defaultOpenCodeDataDir(), 'opencode.db')

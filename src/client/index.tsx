@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, use
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
-import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlOmpProviderInfo, ControlOmpProvidersArgs, ControlOmpProvidersResult, ControlOmpUpstreamProvider, ControlPrebindResult, ControlProbeResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlOmpProviderInfo, ControlOmpProvidersArgs, ControlOmpProvidersResult, ControlOmpUpstreamProvider, ControlBackendDetection, ControlDetectResult, ControlPrebindResult, ControlProbeResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
 
 import { OmpConsole } from './omp-console.js'
 import { PLUGIN_VERSION } from './version.js'
@@ -17,7 +17,9 @@ interface BackendSettings {
   enabled: boolean
   command: string
   cwd: string
+  args?: string[]
   contextWindows?: Record<string, number>
+  homeDir?: string
   overlayPath?: string
   sessionsDir?: string
   dataDir?: string
@@ -27,6 +29,7 @@ interface BackendSettings {
 interface BridgeSettings {
   omp: BackendSettings
   opencode: BackendSettings
+  codex: BackendSettings
   tools: { enabled: boolean; allow: string[] }
   control: { request: string; response: string }
 }
@@ -197,6 +200,9 @@ interface ControlPanel {
 const DEEPSEEK_PATH = 'M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.494 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.822 2.48 2.914.392.051.625.177.891.672-.802.09-2.155.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c-.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z'
 const OMP_PATH = 'M10 14h44v9H43v33h-9V23h-9v22h-9V23H10z'
 const OPENCODE_PATH = 'M16 6H8v12h8V6zm4 16H4V2h16v20z'
+/** Codex 用 OpenAI 官方标识（simple-icons CC0 路径），不再用字母方块冒充品牌图标。 */
+const CODEX_PATH = 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z'
+
 const BACKEND_STYLES: Record<BackendId, { tint: string; border: string; accent: string }> = {
   dsh: { tint: 'color-mix(in srgb, #4D6BFE 10%, transparent)', border: 'color-mix(in srgb, #4D6BFE 26%, transparent)', accent: '#4D6BFE' },
   omp: { tint: 'color-mix(in srgb, #D946EF 11%, transparent)', border: 'color-mix(in srgb, #D946EF 28%, transparent)', accent: '#A21CAF' },
@@ -211,7 +217,6 @@ const BACKEND_STYLES: Record<BackendId, { tint: string; border: string; accent: 
 const BACKEND_ACRONYMS: Partial<Record<BackendId, string>> = {
   claude: 'CL',
   kimi: 'KI',
-  codex: 'CX',
   pi: 'PI',
   codebuddy: 'CB',
 }
@@ -236,6 +241,13 @@ function BackendMark({ backend, size = 16 }: { backend: BackendIdentity['key']; 
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
         <path fill="#6B7CFF" fillRule="evenodd" clipRule="evenodd" d={OPENCODE_PATH} />
+      </svg>
+    )
+  }
+  if (backend === 'codex') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
+        <path fill="#10A37F" d={CODEX_PATH} />
       </svg>
     )
   }
@@ -922,7 +934,7 @@ function ConfirmDialog({ state, busy, onBusy, onClose }: { state: ConfirmState; 
   )
 }
 
-function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencode'; control: ControlPanel; onVersion?: (version: string | undefined, updateAvailable?: boolean) => void }) {
+function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencode' | 'codex'; control: ControlPanel; onVersion?: (version: string | undefined, updateAvailable?: boolean) => void }) {
   const [info, setInfo] = useState<ControlStatus['backends'][string]>()
   const [loading, setLoading] = useState(false)
   const [output, setOutput] = useState('')
@@ -1105,7 +1117,7 @@ function groupByProject(entries: ControlSessionEntry[]): Array<{ cwd: string; en
 }
 
 function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onStats }: {
-  backend: 'omp' | 'opencode'
+  backend: 'omp' | 'opencode' | 'codex'
   control: ControlPanel
   uiWorkspace?: UiWorkspaceLike
   workspaces?: WorkspacesLike
@@ -1691,12 +1703,13 @@ function AddProviderModelRow({ onAdd }: {
 }
 
 
-function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onVersion, onStats }: {
-  backend: 'omp' | 'opencode'
+function BackendTab({ backend, panel, control, settings, onPatch, detection, uiWorkspace, workspaces, sessions, modelDirectories, onConfirm, onVersion, onStats }: {
+  backend: 'omp' | 'opencode' | 'codex'
   panel: { read(): Promise<BridgeSettings>; write(value: BridgeSettings): Promise<void> }
   control: ControlPanel
   settings: BridgeSettings
   onPatch: (patch: Partial<BackendSettings>) => void
+  detection?: ControlBackendDetection
   uiWorkspace?: UiWorkspaceLike
   workspaces?: WorkspacesLike
   sessions?: SessionsService
@@ -1706,6 +1719,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
   onStats?: (count: number, groups: number) => void
 }) {
   const isOmp = backend === 'omp'
+  const isCodex = backend === 'codex'
   const entry = settings[backend]
   const backendStyles = BACKEND_STYLES[backend]
   const [probing, setProbing] = useState(false)
@@ -1727,7 +1741,22 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
         <div style={cardHeadStyle}>
           <span style={accentBarStyle(backendStyles.accent)} />
           <h3 style={cardTitleStyle}>{BACKEND_LABELS[backend]} 配置</h3>
-          <span style={{ marginLeft: 'auto', flex: 'none' }}>
+          <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+            {detection === undefined ? null : (
+              <span
+                title={detection.blockers.join('；') || (detection.cliPath ?? detection.desktopPath ?? '')}
+                style={{
+                  padding: '2px 9px', borderRadius: 999, fontSize: 11, whiteSpace: 'nowrap',
+                  border: `1px solid ${detection.usable ? backendStyles.accent : 'color-mix(in srgb, #d97706 45%, transparent)'}`,
+                  color: detection.usable ? backendStyles.accent : '#d97706',
+                  background: detection.usable ? backendStyles.tint : 'color-mix(in srgb, #d97706 10%, transparent)',
+                }}
+              >
+                {detection.installed
+                  ? `已识别 ${detection.kind === 'both' ? '桌面+CLI' : detection.kind === 'desktop' ? '桌面' : 'CLI'}${detection.version === undefined ? '' : ` ${detection.version}`}`
+                  : '未识别到安装'}
+              </span>
+            )}
             <Switch
               checked={entry.enabled}
               accent={backendStyles.accent}
@@ -1736,6 +1765,33 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
             />
           </span>
         </div>
+        {detection === undefined ? null : (
+          <div style={{ display: 'grid', gap: 6 }}>
+            {detection.blockers.length === 0 ? null : (
+              <div role="alert" style={{ fontSize: 11.5, lineHeight: '17px', color: '#d97706' }}>
+                {detection.blockers.map(blocker => <div key={blocker}>· {blocker}</div>)}
+              </div>
+            )}
+            {detection.suggested === undefined ? null : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  style={buttonStyle}
+                  onClick={() => onPatch({
+                    enabled: true,
+                    command: detection.suggested!.command,
+                    ...(detection.suggested!.args === undefined ? {} : { args: detection.suggested!.args }),
+                    ...(detection.suggested!.homeDir === undefined ? {} : { homeDir: detection.suggested!.homeDir }),
+                  })}
+                >使用检测到的配置并启用</button>
+                <span style={cardHintStyle}>
+                  {detection.suggested.command}{detection.suggested.args === undefined ? '' : ` ${detection.suggested.args.join(' ')}`}
+                  {detection.usable ? '（识别为可用，保存后重载插件生效）' : '（存在阻塞项，先按上面提示处理）'}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px 16px', alignItems: 'start' }}>
           <label style={labelStyle}>可执行文件
             <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
@@ -1743,6 +1799,19 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
           <label style={labelStyle}>默认工作目录
             <input style={inputStyle} value={entry.cwd} onChange={event => onPatch({ cwd: event.target.value })} />
           </label>
+          {isCodex ? (
+            <label style={{ ...labelStyle, gridColumn: '1 / -1' }}>启动参数（每行一个，按顺序传给可执行文件）
+              <textarea
+                style={{ ...inputStyle, minHeight: 64, fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 12, resize: 'vertical', whiteSpace: 'pre', overflowX: 'auto' }}
+                rows={3}
+                wrap="off"
+                spellCheck={false}
+                value={(entry.args ?? []).join('\n')}
+                onChange={event => onPatch({ args: event.target.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) })}
+                placeholder={'-y\n@agentclientprotocol/codex-acp@2.16.1'}
+              />
+            </label>
+          ) : null}
           {isOmp ? (
             <>
               <label style={labelStyle}>Config overlay（可选）
@@ -1752,13 +1821,17 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
                 <input style={inputStyle} value={entry.sessionsDir ?? ''} onChange={event => onPatch({ sessionsDir: event.target.value })} placeholder="留空使用默认 ~/.omp/agent/sessions" />
               </label>
             </>
+          ) : isCodex ? (
+            <label style={labelStyle}>Codex 数据目录（可选）
+              <input style={inputStyle} value={entry.homeDir ?? ''} onChange={event => onPatch({ homeDir: event.target.value })} placeholder="留空使用 ~/.codex" />
+            </label>
           ) : (
             <label style={labelStyle}>数据目录（可选）
               <input style={inputStyle} value={entry.dataDir ?? ''} onChange={event => onPatch({ dataDir: event.target.value })} placeholder="留空使用默认 ~/.local/share/opencode" />
             </label>
           )}
           <label style={labelStyle}>更新包名
-            <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : '例如 @opencode/cli'} />
+            <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : isCodex ? '@agentclientprotocol/codex-acp' : '例如 @opencode/cli'} />
             <span style={cardHintStyle}>填写后开放更新检查与执行；留空只显示版本。</span>
           </label>
           <label style={labelStyle}>包管理器
@@ -1790,6 +1863,15 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
             <span role="alert" style={{ fontSize: 12, color: '#e5484d' }}>连接失败：{probeResult.error ?? '未知原因'}</span>
           )}
         </div>
+        {isCodex ? (
+          <p style={{ ...cardHintStyle, marginTop: 10 }}>
+            Codex 通过 ACP 适配器接入：默认 <code>npx -y @agentclientprotocol/codex-acp@2.16.1</code>，
+            登录沿用本机 Codex（<code>~/.codex/auth.json</code>）。参数里固定了版本号时，更新包后请同步改这里的版本。
+            DSH 的 Plan 映射为 Codex 的 <code>collaboration_mode=plan</code>，思考档位走 <code>reasoning_effort</code>；
+            权限沙箱 <code>mode</code>（read-only / workspace-write / agent / agent-full-access）由 Codex 自己决定，
+            外部进程不受 DSH sandbox 约束。
+          </p>
+        ) : null}
       </section>
 
       {isOmp ? <OmpConsole control={control} /> : null}
@@ -1820,11 +1902,12 @@ export function ConfigSection({ panel, control, services }: {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
-  const [tab, setTab] = useState<'omp' | 'opencode' | 'general'>('omp')
+  const [tab, setTab] = useState<'omp' | 'opencode' | 'codex' | 'general'>('omp')
   const [confirm, setConfirm] = useState<ConfirmState>()
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [conflicts, setConflicts] = useState<string[]>([])
   const [exporting, setExporting] = useState(false)
+  const [detection, setDetection] = useState<Record<string, ControlBackendDetection>>({})
   const [stats, setStats] = useState<{ sessions?: number; groups?: number; version?: string; updateAvailable?: boolean }>({})
   const onStats = useCallback((count: number, groups: number) => {
     setStats(previous => ({ ...previous, sessions: count, groups }))
@@ -1848,6 +1931,20 @@ export function ConfigSection({ panel, control, services }: {
     return () => { active = false }
   }, [panel])
 
+  // 安装自动识别：打开面板时扫一次（PATH / npm 全局 / 桌面安装 / 登录状态）。
+  useEffect(() => {
+    let active = true
+    void control.request<ControlDetectResult>('detect', undefined, 30_000)
+      .then(report => {
+        if (!active) return
+        const map: Record<string, ControlBackendDetection> = {}
+        for (const item of report.backends) map[item.id] = item
+        setDetection(map)
+      })
+      .catch(() => undefined)
+    return () => { active = false }
+  }, [control])
+
   // 轻量冲突探测：路由接管冲突（如 CCGUI 占用 cli-*）只在打开面板时提示一次。
   useEffect(() => {
     let active = true
@@ -1862,7 +1959,7 @@ export function ConfigSection({ panel, control, services }: {
     setSettings(previous => previous === undefined ? previous : { ...previous, ...patch })
   }
 
-  const updateBackend = (backend: 'omp' | 'opencode') => (patch: Partial<BackendSettings>): void => {
+  const updateBackend = (backend: 'omp' | 'opencode' | 'codex') => (patch: Partial<BackendSettings>): void => {
     setMessage('')
     setSettings(previous => previous === undefined ? previous : {
       ...previous,
@@ -1911,11 +2008,12 @@ export function ConfigSection({ panel, control, services }: {
   if (settings === undefined) return <p role="alert">{message || '配置不可用'}</p>
 
   const dirty = JSON.stringify(settings) !== savedSnapshot
-  const enabledBackends = (['omp', 'opencode'] as const).filter(key => settings[key].enabled)
+  const enabledBackends = (['omp', 'opencode', 'codex'] as const).filter(key => settings[key].enabled)
 
   const tabs: Array<{ key: typeof tab; label: string }> = [
     { key: 'omp', label: 'OMP' },
     { key: 'opencode', label: 'OpenCode' },
+    { key: 'codex', label: 'Codex' },
     { key: 'general', label: '通用' },
   ]
 
@@ -1927,7 +2025,7 @@ export function ConfigSection({ panel, control, services }: {
           <strong style={{ fontSize: 14, color: 'var(--dsw-alias-label-primary, #222)' }}>天阙后端桥接</strong>
           <span style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 14%, transparent)', color: '#7C9AFF', fontSize: 11, fontWeight: 600 }}>v{PLUGIN_VERSION}</span>
           <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, flex: 'none' }}>
-            {(['omp', 'opencode'] as const).map(key => (
+            {(['omp', 'opencode', 'codex'] as const).map(key => (
               <span
                 key={key}
                 style={{
@@ -1945,6 +2043,7 @@ export function ConfigSection({ panel, control, services }: {
               >
                 <BackendMark backend={key} size={13} />
                 {settings[key].enabled ? BACKEND_LABELS[key] : `${BACKEND_LABELS[key]} · 未启用`}
+                {detection[key]?.installed === true ? ` · ${detection[key].kind === 'both' ? '桌面+CLI' : detection[key].kind === 'desktop' ? '桌面' : 'CLI'}` : ''}
               </span>
             ))}
           </span>
@@ -1956,7 +2055,7 @@ export function ConfigSection({ panel, control, services }: {
           <div style={{ display: 'grid', gap: 4, paddingRight: 18, ...statDividerStyle }}>
             <b style={statNumberStyle}>
               <span style={statDotStyle('#4D6BFE')} />
-              {enabledBackends.length} / 2
+              {enabledBackends.length} / 3
             </b>
             <span style={statLabelStyle}>
               已启用后端{enabledBackends.length === 0 ? '' : `（${enabledBackends.map(key => BACKEND_LABELS[key]).join('、')}）`}
@@ -1971,11 +2070,11 @@ export function ConfigSection({ panel, control, services }: {
           </div>
           <div style={{ display: 'grid', gap: 4, paddingLeft: 18 }}>
             <b style={statNumberStyle}>
-              <span style={statDotStyle(BACKEND_STYLES[tab === 'opencode' ? 'opencode' : 'omp'].accent)} />
+              <span style={statDotStyle(BACKEND_STYLES[tab === 'opencode' ? 'opencode' : tab === 'codex' ? 'codex' : 'omp'].accent)} />
               {tab !== 'general' && !settings[tab].enabled ? '未启用' : (stats.version ?? '—')}
             </b>
             <span style={statLabelStyle}>
-               {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本
+               {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : tab === 'codex' ? 'codex' : 'omp']} 当前版本
               {stats.updateAvailable === true ? (
                 <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11, fontWeight: 600, marginLeft: 6 }}>有新版本</span>
               ) : null}
@@ -2052,6 +2151,7 @@ export function ConfigSection({ panel, control, services }: {
             control={control}
             settings={settings}
             onPatch={updateBackend('omp')}
+            detection={detection.omp}
             uiWorkspace={services.uiWorkspace}
             workspaces={services.workspaces}
             sessions={services.sessions}
@@ -2068,6 +2168,24 @@ export function ConfigSection({ panel, control, services }: {
             control={control}
             settings={settings}
             onPatch={updateBackend('opencode')}
+            detection={detection.opencode}
+            uiWorkspace={services.uiWorkspace}
+            workspaces={services.workspaces}
+            sessions={services.sessions}
+            modelDirectories={services.modelDirectories}
+            onConfirm={setConfirm}
+            onVersion={onVersion}
+            onStats={onStats}
+          />
+        ) : null}
+        {tab === 'codex' ? (
+          <BackendTab
+            backend="codex"
+            panel={panel}
+            control={control}
+            settings={settings}
+            onPatch={updateBackend('codex')}
+            detection={detection.codex}
             uiWorkspace={services.uiWorkspace}
             workspaces={services.workspaces}
             sessions={services.sessions}
@@ -2169,6 +2287,13 @@ export function apply(ctx: Context): void {
         { op: 'set', path: ['opencode', 'dataDir'], value: value.opencode.dataDir },
         { op: 'set', path: ['opencode', 'contextWindows'], value: value.opencode.contextWindows ?? {} },
         { op: 'set', path: ['opencode', 'update'], value: value.opencode.update },
+        { op: 'set', path: ['codex', 'enabled'], value: value.codex.enabled },
+        { op: 'set', path: ['codex', 'command'], value: value.codex.command },
+        { op: 'set', path: ['codex', 'args'], value: value.codex.args ?? [] },
+        { op: 'set', path: ['codex', 'cwd'], value: value.codex.cwd },
+        { op: 'set', path: ['codex', 'homeDir'], value: value.codex.homeDir ?? '' },
+        { op: 'set', path: ['codex', 'contextWindows'], value: value.codex.contextWindows ?? {} },
+        { op: 'set', path: ['codex', 'update'], value: value.codex.update },
         { op: 'set', path: ['tools', 'enabled'], value: value.tools.enabled },
         { op: 'set', path: ['tools', 'allow'], value: value.tools.allow },
       ], snapshot.revision)

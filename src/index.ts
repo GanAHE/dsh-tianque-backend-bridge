@@ -18,6 +18,8 @@ import { OmpConsoleService } from './host/omp-console.js'
 import { OmpMemoryService } from './host/omp-memory.js'
 import { OmpBackendProvider } from './host/backends/omp-provider.js'
 import { readOpenCodeContextWindows } from './host/backends/opencode-context.js'
+import { formatCodexConfigSummary, readCodexConfigSummary } from './host/codex-config.js'
+import { detectBackends, resolveOpenCodeCommand } from './host/detect.js'
 import { BackendSessionCatalog } from './host/session-catalog.js'
 import { buildDiagnostics, readDebugLogTail, recordEvent } from './host/diagnostics.js'
 import { serviceOf } from './host/service-access.js'
@@ -60,6 +62,16 @@ export interface Config {
     contextWindows: Record<string, number>
     update: UpdateMapping
   }
+  codex: {
+    enabled: boolean
+    command: string
+    args: string[]
+    cwd: string
+    homeDir: string
+    /** Codex model id → context window override, used when ACP does not expose a window. */
+    contextWindows: Record<string, number>
+    update: UpdateMapping
+  }
   tools: {
     enabled: boolean
     allow: string[]
@@ -80,6 +92,7 @@ interface ConfigRef<T> {
 interface ConfigInput {
   omp: ConfigRef<Config['omp']>
   opencode: ConfigRef<Config['opencode']>
+  codex: ConfigRef<Config['codex']>
   tools: ConfigRef<Config['tools']>
   control: ConfigRef<Config['control']>
 }
@@ -146,6 +159,23 @@ export const Config = z.object({
     contextWindows: {},
     update: { manager: 'npm', package: '' },
   })),
+  codex: volatile(z.object({
+    enabled: z.boolean().default(false),
+    command: z.string().default('npx'),
+    args: z.array(z.string()).default(['-y', '@agentclientprotocol/codex-acp@2.16.1']),
+    cwd: z.string().default(process.cwd()),
+    homeDir: z.string().default(''),
+    contextWindows: z.dict(z.number()).default({}),
+    update: updateMapping,
+  }).default({
+    enabled: false,
+    command: 'npx',
+    args: ['-y', '@agentclientprotocol/codex-acp@2.16.1'],
+    cwd: process.cwd(),
+    homeDir: '',
+    contextWindows: {},
+    update: { manager: 'npm', package: '@agentclientprotocol/codex-acp' },
+  })),
   tools: volatile(z.object({
     enabled: z.boolean().default(true),
     allow: z.array(z.string()).default([...DEFAULT_TOOL_ALLOW]),
@@ -160,10 +190,9 @@ export const Config = z.object({
 })
 
 /** CCGUI 时代的 ACP agent 命令行；只做迁移承接，命令按需随版本更新。 */
-const LEGACY_AGENT_COMMANDS: Record<Exclude<BackendId, 'dsh' | 'omp' | 'opencode'>, { command: string; args: string[] }> = {
+const LEGACY_AGENT_COMMANDS: Record<Exclude<BackendId, 'dsh' | 'omp' | 'opencode' | 'codex'>, { command: string; args: string[] }> = {
   claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp@0.101.0'] },
   kimi: { command: 'npx', args: ['-y', '@moonshot-ai/kimi-code@2.5.2', 'acp'] },
-  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp@2.5.0'] },
   pi: { command: 'npx', args: ['-y', 'pi-acp@0.0.34'] },
   codebuddy: { command: 'codebuddy', args: ['--acp'] },
 }
@@ -178,6 +207,7 @@ function settingsOf(config: ConfigInput): Config {
   return {
     omp: snapshot(config.omp),
     opencode: snapshot(config.opencode),
+    codex: snapshot(config.codex),
     tools: snapshot(config.tools),
     control: snapshot(config.control),
   }
@@ -322,6 +352,47 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     if (aliasesFree) routes.push('cli-opencode')
   }
 
+  // Codex 是第一个一等 ACP 后端：配置、命令参数、工作目录、版本更新都不再藏在
+  // CCGUI legacy loop 里；默认仍通过官方兼容的 codex-acp 包启动，用户可在 UI 中替换。
+  if (current().codex.enabled && Acp !== undefined) {
+    registry.register({
+      id: 'codex',
+      cacheKey: () => {
+        const options = current().codex
+        return JSON.stringify([options.command, options.args, options.cwd])
+      },
+      create: () => {
+        const options = current().codex
+        return new Acp({
+          id: 'codex',
+          command: options.command,
+          args: options.args,
+          cwd: options.cwd,
+          contextWindow: model => options.contextWindows?.[model],
+          configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
+          // 实测 codex-acp 2.16.1：Plan 在 collaboration_mode（default/plan），
+          // mode 是权限沙箱（read-only/workspace-write/agent/agent-full-access），
+          // 不能拿 Plan 去改用户的权限范围。
+          planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },
+          // Codex 支持 v2：能收到 terminal / subagent 更新；失败自动回退 v1。
+          protocol: 'v2',
+          // DSH 权限预设 → Codex 权限沙箱：只读预设必须真的只读，完全访问才给 full。
+          sandboxModes: {
+            'read-only': 'read-only',
+            'workspace-write': 'workspace-write',
+            'danger-full-access': 'agent-full-access',
+          },
+          onStderr: line => {
+            recordEvent('codex', line)
+            ctx.logger.warn(`[codex] ${line}`)
+          },
+        })
+      },
+    })
+    routes.push('tianque-codex')
+    if (aliasesFree) routes.push('cli-codex')
+  }
+
   if (Acp !== undefined) {
     for (const [id, spec] of Object.entries(LEGACY_AGENT_COMMANDS)) {
       const backend = id as Exclude<BackendId, 'dsh' | 'omp' | 'opencode'>
@@ -357,6 +428,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
   const catalog = new BackendSessionCatalog(store, {
     ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
     ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
+    ...(current().codex.homeDir === undefined || current().codex.homeDir === '' ? {} : { codexHomeDir: current().codex.homeDir }),
     // ctx.sessions 是内存态：已 released 的会话查不到，前端据此不再给会失败的「跳转」。
     isLiveDshSession: (id) => {
       const sessions = ctx.get('sessions') as { get?(sessionId: string): unknown } | undefined
@@ -415,6 +487,14 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         updateManager: current().opencode.update.manager === 'bun' ? 'bun' : 'npm',
         updatePackage: current().opencode.update.package,
       },
+      {
+        id: 'codex',
+        enabled: current().codex.enabled,
+        command: current().codex.command,
+        args: current().codex.args,
+        updateManager: current().codex.update.manager === 'bun' ? 'bun' : 'npm',
+        updatePackage: current().codex.update.package,
+      },
     ],
     conflicts: () => conflicts,
     activeSessions: () => adapter.activeSessionCount(),
@@ -433,7 +513,14 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     history: {
       ...(current().omp.sessionsDir === '' ? {} : { ompSessionsDir: current().omp.sessionsDir }),
       ...(current().opencode.dataDir === '' ? {} : { opencodeDataDir: current().opencode.dataDir }),
+      ...(current().codex.homeDir === undefined || current().codex.homeDir === '' ? {} : { codexHomeDir: current().codex.homeDir }),
     },
+    // 安装自动识别：只读扫描 PATH / npm 全局 / 桌面安装目录与登录状态。
+    detect: async () => await detectBackends({
+      ...(current().codex.homeDir === '' ? {} : { codexHomeDir: current().codex.homeDir }),
+      ompCommand: current().omp.command,
+      opencodeCommand: current().opencode.command,
+    }),
     // 连接自检：真的拉起一次后端读模型目录。Codex 未登录 / npx 拉包失败时，
     // 用户在这里就能看到原因，而不是发一条消息才发现后端不可用。
     probe: async backend => {
@@ -451,9 +538,15 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         return { backend, ok: true, models: models.length, elapsedMs: Date.now() - started }
       } catch (error) {
         const raw = error instanceof Error ? error.message : String(error)
-        const message = raw.includes('not registered')
+        let message = raw.includes('not registered')
           ? `${BACKEND_LABELS[backend]} 未注册：请先启用并保存，然后重载插件 / 重启 DSH（${raw}）`
           : raw
+        if (backend === 'codex') {
+          // Codex 的 Internal error 常常来自本机配置（自定义上游 / 缺失 catalog），
+          // 把配置摘要附在失败原因里，用户不用翻 config.toml 就能定位。
+          const summary = readCodexConfigSummary(current().codex.homeDir || join(homedir(), '.codex'))
+          if (summary !== undefined) message = `${message}（Codex 配置：${formatCodexConfigSummary(summary)}）`
+        }
         recordEvent('probe', `backend=${backend} failed: ${message}`)
         return { backend, ok: false, models: 0, error: message, elapsedMs: Date.now() - started }
       } finally {
@@ -471,6 +564,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         backends: [
           { id: 'omp', enabled: current().omp.enabled, command: current().omp.command },
           { id: 'opencode', enabled: current().opencode.enabled, command: current().opencode.command },
+          { id: 'codex', enabled: current().codex.enabled, command: current().codex.command },
         ],
         models: cataloged.map(model => ({
           backend: model.backend,
@@ -487,7 +581,19 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           ...(record.createdAt === '' ? {} : { createdAt: record.createdAt }),
         })),
         debugLogTail: readDebugLogTail(),
-        extra: { agentRegistry: adapter.diagnoseAgents(), modelDiscoveryErrors: registry.modelDiscoveryErrors() },
+        extra: {
+          agentRegistry: adapter.diagnoseAgents(),
+          modelDiscoveryErrors: registry.modelDiscoveryErrors(),
+          codex: {
+            config: readCodexConfigSummary(current().codex.homeDir || join(homedir(), '.codex')),
+            enabled: current().codex.enabled,
+            command: current().codex.command,
+            args: current().codex.args,
+            cwd: current().codex.cwd,
+            homeDir: current().codex.homeDir,
+            contextWindows: current().codex.contextWindows,
+          },
+        },
       })
     },
   })
@@ -508,7 +614,4 @@ function pluginVersion(): string {
   return cachedVersion
 }
 
-function resolveOpenCodeCommand(command: string): string {
-  if (process.platform !== 'win32' || command !== 'opencode' || process.env.APPDATA === undefined) return command
-  return join(process.env.APPDATA, 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')
-}
+
