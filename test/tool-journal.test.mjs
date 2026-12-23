@@ -108,3 +108,39 @@ test('clips oversized tool output', () => {
   assert.ok(text.length < 5_000, `expected clipped text, got ${text.length}`)
   assert.ok(text.endsWith('（已截断）'))
 })
+
+test('streaming tool updates append partial results and keep the call mapping for the final result', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-call', callId: 'call-1', name: 'exec', arguments: { command: 'build' } }, context)
+  journal.record('session-1', { type: 'tool-update', callId: 'call-1', result: 'line 1\n' }, context)
+  journal.record('session-1', { type: 'tool-update', callId: 'call-1', result: 'line 2\n' }, context)
+  journal.record('session-1', { type: 'tool-result', callId: 'call-1', result: 'done' }, context)
+  const results = session.appended.filter(entry => entry.type === 'tool/result')
+  assert.equal(results.length, 3)
+  // 最终结果仍关联到声明序号
+  assert.deepEqual(results.at(-1).opts.sourceEventSeqs, [1])
+})
+
+test('orphan streaming updates without a declared call are ignored', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-update', callId: 'terminal-9', result: 'x' }, context)
+  assert.equal(session.appended.length, 0)
+})
+
+test('subagent spawn and completion project as a single tool card lifecycle', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'subagent', subagent: { subagentSessionId: 'child-1', name: 'reviewer', task: 'review diff', state: { state: 'running' } } }, context)
+  journal.record('session-1', { type: 'subagent', subagent: { subagentSessionId: 'child-1', state: { state: 'running' } } }, context)
+  journal.record('session-1', { type: 'subagent', subagent: { subagentSessionId: 'child-1', state: { state: 'idle', stopReason: 'end_turn' } } }, context)
+  const calls = session.appended.filter(entry => entry.type === 'tool/call')
+  const results = session.appended.filter(entry => entry.type === 'tool/result')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].data.name, 'subagent:reviewer')
+  assert.equal(results.length, 1)
+  // 收尾后再 running 视为子代理恢复：重新声明一张新卡
+  journal.record('session-1', { type: 'subagent', subagent: { subagentSessionId: 'child-1', state: { state: 'running' } } }, context)
+  assert.equal(session.appended.filter(entry => entry.type === 'tool/call').length, 2)
+})

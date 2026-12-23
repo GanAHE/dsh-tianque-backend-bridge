@@ -41,11 +41,17 @@ export interface ToolJournalContext {
 export class BackendToolJournal {
   /** callId → 已追加的 tool/call 事件序号，供 tool/result 关联。 */
   private readonly calls = new Map<string, { seq: number | undefined; turn: number; step: number }>()
+  /** 已声明的子代理卡片：spawn/running 更新只声明一次，idle 时收尾。 */
+  private readonly subagents = new Set<string>()
 
   constructor(private readonly ctx: Context) {}
 
   record(sessionId: string, event: BackendEvent, context: ToolJournalContext): void {
-    if (event.type !== 'tool-call' && event.type !== 'tool-result') return
+    if (event.type === 'subagent') {
+      this.recordSubagent(sessionId, event.subagent, context)
+      return
+    }
+    if (event.type !== 'tool-call' && event.type !== 'tool-result' && event.type !== 'tool-update') return
     try {
       const session = this.sessionOf(sessionId)
       if (session === undefined) return
@@ -69,6 +75,25 @@ export class BackendToolJournal {
         this.calls.set(event.callId, { seq, turn: boundary.turn, step: boundary.step })
         return
       }
+      if (event.type === 'tool-update') {
+        // 流式增量：只给已声明的工具卡追加部分结果，保留映射等最终结果；
+        // 无主增量（terminalId 与 toolCallId 不同源等）直接忽略，不造孤儿卡片。
+        const partial = this.calls.get(event.callId)
+        if (partial === undefined) return
+        const partialMessage = createToolResultMessage({
+          callId: event.callId as ToolCallId,
+          content: contentOf(event.result, false),
+          isError: false,
+        })
+        session.append('tool/result', {
+          turn: partial.turn,
+          step: partial.step,
+          message: partialMessage,
+        }, partial.seq === undefined
+          ? { surfaceOp: 'append' }
+          : { surfaceOp: 'append', sourceEventSeqs: [partial.seq] })
+        return
+      }
       const known = this.calls.get(event.callId)
       this.calls.delete(event.callId)
       const message = createToolResultMessage({
@@ -89,6 +114,48 @@ export class BackendToolJournal {
         // 表面约束不满足时退化成普通追加，宁可卡片样式差一点也不要中断。
         session.append('tool/result', data, { surfaceOp: 'append' })
       }
+    } catch {
+      // 纯展示，失败就算了。
+    }
+  }
+
+  /**
+   * 子代理投影成工具卡：spawn/running 声明一张「subagent」卡（任务作参数），
+   * idle/completed 用最终状态收尾。DSH 没有原生子代理事件，工具卡是最贴近的可见载体。
+   */
+  private recordSubagent(sessionId: string, subagent: unknown, context: ToolJournalContext): void {
+    try {
+      const info = subagent as { subagentSessionId?: string; sessionId?: string; name?: string; title?: string; task?: string; description?: string; state?: { state?: string; stopReason?: string } }
+      const id = info.subagentSessionId ?? info.sessionId
+      if (id === undefined) return
+      const session = this.sessionOf(sessionId)
+      if (session === undefined) return
+      const boundary = this.boundaryOf(session)
+      const state = info.state?.state
+      if (state === 'idle' || state === 'completed' || state === 'failed') {
+        if (!this.subagents.has(id)) return
+        this.subagents.delete(id)
+        const known = this.calls.get(id)
+        this.calls.delete(id)
+        const message = createToolResultMessage({
+          callId: id as ToolCallId,
+          content: contentOf({ state, stopReason: info.state?.stopReason, title: info.title ?? info.name }, state === 'failed'),
+          isError: state === 'failed',
+        })
+        session.append('tool/result', { turn: known?.turn ?? boundary.turn, step: known?.step ?? boundary.step, message }, known?.seq === undefined
+          ? { surfaceOp: 'append' }
+          : { surfaceOp: 'append', sourceEventSeqs: [known.seq] })
+        return
+      }
+      if (this.subagents.has(id)) return
+      this.subagents.add(id)
+      this.record(sessionId, {
+        type: 'tool-call',
+        callId: id,
+        name: `subagent:${info.name ?? info.title ?? 'agent'}`,
+        arguments: { task: info.task ?? info.description ?? '' },
+        title: info.title ?? info.name,
+      }, context)
     } catch {
       // 纯展示，失败就算了。
     }
