@@ -40,3 +40,25 @@ test('reports the first output line when check output carries no versions', () =
   const parsed = parseOmpSelfUpdateCheck('Error: Unknown command update\n')
   assert.deepEqual(parsed, { error: 'Error: Unknown command update' })
 })
+
+// ---- 启动器版本推导（Codex 默认 npx -y pkg@ver） ----
+
+import { isLauncherCommand, pinnedPackageVersion } from '../lib/types/host/tooling.js'
+
+test('launcher commands are recognised across platforms and shims', () => {
+  assert.equal(isLauncherCommand('npx'), true)
+  assert.equal(isLauncherCommand('C:\\Users\\me\\AppData\\Roaming\\npm\\npx.cmd'), true)
+  assert.equal(isLauncherCommand('/usr/local/bin/bunx'), true)
+  assert.equal(isLauncherCommand('opencode'), false)
+  assert.equal(isLauncherCommand('omp'), false)
+})
+
+test('pinned package version comes from launcher args, not from npm itself', () => {
+  const pkg = '@agentclientprotocol/codex-acp'
+  assert.equal(pinnedPackageVersion(['-y', `${pkg}@2.5.0`], pkg), '2.5.0')
+  assert.equal(pinnedPackageVersion(['-y', `${pkg}@2.16.1`], pkg), '2.16.1')
+  assert.equal(pinnedPackageVersion(['-y', `${pkg}@latest`], pkg), undefined)
+  assert.equal(pinnedPackageVersion(['-y', pkg], pkg), undefined)
+  assert.equal(pinnedPackageVersion(['-y', 'other-pkg@1.0.0'], pkg), undefined)
+  assert.equal(pinnedPackageVersion(['-y', `${pkg}@2.5.0`], ''), undefined)
+})

@@ -51,8 +51,25 @@ export interface AcpBackendProviderOptions {
   noModelDiscovery?: boolean
   /** 各 agent 的 configOption id 不同；缺对应 id 时 setter 只更新本地状态。 */
   configIds?: { model: string; effort: string; mode: string }
+  /**
+   * Plan / 普通模式在该 agent 里的真实取值。OpenCode 用 plan/build，
+   * Codex 用 read-only/workspace-write；写错值后端会拒绝，DSH 的 Plan 就落不了地。
+   */
+  modeValues?: { plan: string; build: string }
+  /**
+   * Plan 模式真正对应的 config option。Codex 把「规划」放在 `collaboration_mode`
+   * （default/plan），`mode` 是权限沙箱（read-only/workspace-write/agent/…），
+   * 两者不能混用：把 Plan 写成 mode 会顺手改掉用户的权限范围。
+   */
+  planOption?: { id: string; plan: string; build: string }
   /** ACP 不公布上下文窗口；由宿主按模型 id 补充，供 DSH 计算压缩预算。 */
   contextWindow?: (modelId: string) => number | undefined
+  /**
+   * 静默超时：一轮 prompt 连续这么久没有任何事件/响应就中止并报错。
+   * 真实 Codex 网关报错时适配器会内部重试数分钟，DSH 侧不能跟着干等。
+   * 0 表示关闭。正常长任务会持续流式输出思考/工具事件，不会触发。
+   */
+  stallTimeoutMs?: number
 }
 
 interface PendingPermission {
@@ -62,6 +79,8 @@ interface PendingPermission {
 
 interface AgentCapabilitiesLike {
   mcpCapabilities?: { http?: boolean }
+  /** 支持 `session/load`（回放历史）；`session/resume` 不可用时的退路。 */
+  loadSession?: boolean
 }
 
 function debug(line: string): void {
@@ -92,7 +111,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /** 档位高低顺序；请求档位不存在时用它挑最近的合法档位（max → high）。 */
-const EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 
 function nearestEffort(level: string, values: string[]): string | undefined {
   const wanted = EFFORT_ORDER.indexOf(level)
@@ -124,8 +143,11 @@ class AsyncQueue<T> implements AsyncIterable<T> {
   private closed = false
   private failure: Error | undefined
 
+  constructor(private readonly onPush?: () => void) {}
+
   push(value: T): void {
     if (this.closed) return
+    this.onPush?.()
     const waiter = this.waiters.shift()
     if (waiter !== undefined) waiter.resolve({ value, done: false })
     else this.values.push(value)
@@ -193,9 +215,10 @@ function usageFromResponse(response: unknown): BackendUsage | undefined {
   const parsed: BackendUsage = {
     inputTokens: counter('inputTokens'),
     outputTokens: counter('outputTokens'),
-    reasoningTokens: counter('reasoningTokens'),
-    cacheReadTokens: counter('cacheReadTokens'),
-    cacheWriteTokens: counter('cacheWriteTokens'),
+    // ACP 标准字段（Codex）与 OpenCode 早期字段并存；两套都兼容。
+    reasoningTokens: counter('thoughtTokens') ?? counter('reasoningTokens'),
+    cacheReadTokens: counter('cachedReadTokens') ?? counter('cacheReadTokens'),
+    cacheWriteTokens: counter('cachedWriteTokens') ?? counter('cacheWriteTokens'),
   }
   return parsed.inputTokens === undefined || parsed.outputTokens === undefined ? undefined : parsed
 }
@@ -245,10 +268,14 @@ export class AcpBackendProvider implements BackendProvider {
    */
   private readonly modelEfforts = new Map<string, { efforts: Array<{ id: string; name: string }>; current: string }>()
   private readonly configIds: { model: string; effort: string; mode: string }
+  private readonly modeValues: { plan: string; build: string }
+  private readonly planOption: { id: string; plan: string; build: string } | undefined
 
   constructor(private readonly options: AcpBackendProviderOptions) {
     this.id = options.id ?? 'opencode'
     this.configIds = options.configIds ?? { model: 'model', effort: 'effort', mode: 'mode' }
+    this.modeValues = options.modeValues ?? { plan: 'plan', build: 'build' }
+    this.planOption = options.planOption
   }
 
   setPermissionResolver(resolver: (request: BackendPermissionRequest) => Promise<BackendPermissionDecision>): void {
@@ -289,7 +316,6 @@ export class AcpBackendProvider implements BackendProvider {
       connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
-          elicitation: { form: true },
           session: { compaction: true },
         },
       }),
@@ -424,13 +450,40 @@ export class AcpBackendProvider implements BackendProvider {
       backend: this.id,
       model: currentValue(configOption(this.configOptions, this.configIds.model)),
       thinking: currentValue(configOption(this.configOptions, this.configIds.effort)),
-      planMode: currentValue(configOption(this.configOptions, this.configIds.mode)) === 'plan',
+      planMode: this.isPlanValue(currentValue(configOption(this.configOptions, this.planConfig().id))),
     }
     this.session = session
     if (options.model !== undefined) await this.setModel(options.model)
     if (options.thinking !== undefined) await this.setThinking(options.thinking)
     if (options.planMode !== undefined) await this.setPlanMode(options.planMode)
     return session
+  }
+
+  /**
+   * resume 请求：Codex 的会话锁在客户端退出后短暂残留（"in use by another Codex client"），
+   * 等一小会儿重试一次；仍被占用就给出可操作的提示，而不是裸抛协议错误。
+   */
+  private async requestResume(
+    connection: ClientConnection,
+    params: { sessionId: string; cwd: string; mcpServers: McpServer[] },
+  ): Promise<{ configOptions?: readonly SessionConfigOption[] | null }> {
+    try {
+      return await connection.agent.request(methods.agent.session.resume, params)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/in use by another/i.test(message)) throw error
+      recordEvent('acp', `resume locked id=${this.id}; retrying once`)
+      await new Promise(resolve => setTimeout(resolve, 1_500))
+      try {
+        return await connection.agent.request(methods.agent.session.resume, params)
+      } catch (retryError) {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError)
+        if (/in use by another/i.test(retryMessage)) {
+          throw new Error(`该 Codex 会话仍被其它客户端占用（Codex 桌面 / CLI / IDE 插件）。请先在那边关闭会话或退出客户端，再回到 DSH 打开。原始错误：${retryMessage}`)
+        }
+        throw retryError
+      }
+    }
   }
 
   async resumeSession(options: ResumeBackendSessionOptions): Promise<BackendSession> {
@@ -438,11 +491,23 @@ export class AcpBackendProvider implements BackendProvider {
     await this.dispose()
     const connection = await this.connect(options.cwd)
     this.connection = connection
-    const response = await connection.agent.request(methods.agent.session.resume, {
+    const params = {
       sessionId: options.backendSessionId,
       cwd: options.cwd,
       mcpServers: this.mcpInjection(options),
-    })
+    }
+    let response: { configOptions?: readonly SessionConfigOption[] | null }
+    try {
+      response = await this.requestResume(connection, params)
+    } catch (error) {
+      // 只有「不支持 resume」才退到 session/load；会话被占用等业务错误必须原样
+      // （带可操作提示）抛给用户，不能换个方法再撞一次墙并把提示覆盖掉。
+      const message = error instanceof Error ? error.message : String(error)
+      const unsupported = /method not found|unknown method|unsupported|not implemented|-32601/i.test(message)
+      if (!unsupported || this.agentCapabilities?.loadSession !== true) throw error
+      recordEvent('acp', `resume unsupported id=${this.id}; falling back to session/load`)
+      response = await connection.agent.request(methods.agent.session.load, params)
+    }
     this.configOptions = response.configOptions
     this.lastUsage = undefined
     const session: BackendSession = {
@@ -450,7 +515,7 @@ export class AcpBackendProvider implements BackendProvider {
       backend: this.id,
       model: currentValue(configOption(this.configOptions, this.configIds.model)),
       thinking: currentValue(configOption(this.configOptions, this.configIds.effort)),
-      planMode: currentValue(configOption(this.configOptions, this.configIds.mode)) === 'plan',
+      planMode: this.isPlanValue(currentValue(configOption(this.configOptions, this.planConfig().id))),
     }
     this.session = session
     if (options.model !== undefined) await this.setModel(options.model)
@@ -459,9 +524,32 @@ export class AcpBackendProvider implements BackendProvider {
     return session
   }
 
+  /** 静默看门狗：有任何事件就续期；超时则取消本轮并给出可读失败。 */
+  private watchStall(queue: AsyncQueue<BackendEvent>): { rearm: () => void; disarm: () => void } {
+    const ms = this.options.stallTimeoutMs ?? 120_000
+    if (ms <= 0) return { rearm: () => undefined, disarm: () => undefined }
+    let timer: NodeJS.Timeout | undefined
+    const arm = (): void => {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        recordEvent('acp', `prompt stalled id=${this.id} after ${ms}ms`)
+        void this.cancel()
+        queue.fail(new Error(`${this.id} 后端 ${Math.round(ms / 1000)} 秒内没有任何响应（上游可能报错或正在重试），已中止本轮；可重试或检查后端登录/网络`))
+      }, ms)
+      timer.unref()
+    }
+    arm()
+    return { rearm: arm, disarm: () => clearTimeout(timer) }
+  }
+
   async *prompt(input: BackendPrompt): AsyncIterable<BackendEvent> {
     if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
-    const queue = new AsyncQueue<BackendEvent>()
+    let rearm = (): void => undefined
+    let disarm = (): void => undefined
+    const queue = new AsyncQueue<BackendEvent>(() => rearm())
+    const watch = this.watchStall(queue)
+    rearm = watch.rearm
+    disarm = watch.disarm
     this.queue = queue
     const prompt: ContentBlock[] = [{ type: 'text', text: input.text }]
     for (const image of input.images ?? []) prompt.push({ type: 'image', data: image.data, mimeType: image.mimeType })
@@ -492,7 +580,81 @@ export class AcpBackendProvider implements BackendProvider {
       yield* queue
     } finally {
       input.signal.removeEventListener('abort', onAbort)
+      disarm()
       this.queue = undefined
+    }
+  }
+
+  /**
+   * ACP 后端的辅助请求兜底。
+   *
+   * Codex/Claude 等后端没有 OMP 的 `--no-session` 临时 RPC。这里用一次独立
+   * ACP session，执行 prompt 后关闭，避免 adapter 在上下文压缩/标题阶段直接报
+   * UNSUPPORTED_OPTION。辅助请求不会写入主绑定，也不会安装宿主工具。
+   */
+  async *promptOnce(input: BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<BackendEvent> {
+    const connection = await this.connect(input.cwd)
+    let rearm = (): void => undefined
+    let disarm = (): void => undefined
+    const queue = new AsyncQueue<BackendEvent>(() => rearm())
+    const watch = this.watchStall(queue)
+    rearm = watch.rearm
+    disarm = watch.disarm
+    let sessionId: string | undefined
+    try {
+      const response = await connection.agent.request(methods.agent.session.new, {
+        cwd: input.cwd,
+        mcpServers: [],
+      })
+      sessionId = response.sessionId
+      this.connection = connection
+      this.configOptions = response.configOptions
+      this.session = {
+        id: sessionId,
+        backend: this.id,
+        model: currentValue(configOption(response.configOptions, this.configIds.model)),
+        thinking: currentValue(configOption(response.configOptions, this.configIds.effort)),
+        planMode: false,
+      }
+      // 文本增量走 session/update；不挂 queue 就只会拿到 usage，压缩摘要会是空的。
+      this.queue = queue
+      if (input.model !== '') await this.setModel(input.model).catch(() => undefined)
+      if (input.thinking !== undefined) await this.setThinking(input.thinking).catch(() => undefined)
+      const prompt: ContentBlock[] = [{ type: 'text', text: input.text }]
+      for (const image of input.images ?? []) prompt.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+      const responsePromise = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt })
+      void responsePromise.then(result => {
+        const usage = requestDeltaUsage(undefined, usageFromResponse(result))
+        if (usage !== undefined) {
+          this.usage = usage
+          queue.push({ type: 'usage', usage })
+        }
+        queue.push({ type: 'complete', stopReason: result.stopReason })
+        queue.close()
+      }).catch(error => queue.fail(error instanceof Error ? error : new Error(String(error))))
+      const onAbort = (): void => {
+        void this.cancel()
+        queue.push({ type: 'complete', stopReason: 'cancelled' })
+        queue.close()
+      }
+      input.signal.addEventListener('abort', onAbort, { once: true })
+      if (input.signal.aborted) onAbort()
+      try {
+        yield* queue
+      } finally {
+        input.signal.removeEventListener('abort', onAbort)
+      }
+    } catch (error) {
+      yield { type: 'error', message: error instanceof Error ? error.message : String(error) }
+      yield { type: 'complete', stopReason: 'error' }
+    } finally {
+      disarm()
+      this.queue = undefined
+      if (sessionId !== undefined) {
+        await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined)
+      }
+      this.session = undefined
+      await this.closeConnection()
     }
   }
 
@@ -632,15 +794,30 @@ export class AcpBackendProvider implements BackendProvider {
     }
   }
 
+  /** Plan 用哪个 config option：优先 agent 专属的 planOption，否则退回 mode。 */
+  private planConfig(): { id: string; plan: string; build: string } {
+    return this.planOption ?? { id: this.configIds.mode, ...this.modeValues }
+  }
+
+  /** 该 agent 的取值是否代表 Plan（规划模式）。 */
+  private isPlanValue(value: string): boolean {
+    return value === this.planConfig().plan
+  }
+
   async setPlanMode(enabled: boolean): Promise<void> {
     if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
     if (this.session.planMode === enabled) return
+    const plan = this.planConfig()
+    const value = enabled ? plan.plan : plan.build
     try {
-      await this.applyConfigOption(this.configIds.mode, enabled ? 'plan' : 'build')
+      await this.applyConfigOption(plan.id, value)
       this.session.planMode = enabled
     } catch (error) {
-      // 后端不支持该 mode 时保持原状，同样不中断本轮。
-      debug(`mode ${enabled ? 'plan' : 'build'} rejected: ${error instanceof Error ? error.message : String(error)}`)
+      // 后端不支持该 mode 时保持原状，同样不中断本轮；但要留下可诊断的记录，
+      // 否则用户以为 Plan 生效了，实际后端仍在可写模式。
+      const reason = error instanceof Error ? error.message : String(error)
+      recordEvent('acp', `mode ${value} rejected id=${this.id}: ${reason}`)
+      debug(`mode ${value} rejected: ${reason}`)
     }
   }
 

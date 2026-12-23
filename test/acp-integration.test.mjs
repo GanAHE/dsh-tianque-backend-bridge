@@ -8,13 +8,14 @@ import { AcpBackendProvider } from '../lib/types/host/backends/acp-provider.js'
  * 进程内 ACP 桩：不拉起 opencode，只用 ndjson 扮演 agent 侧协议。
  * 用来覆盖「模型档位 / 会话恢复 / 卸载中断」这些真实后端才会踩到的路径。
  */
-function createStubAgent ({ models, efforts, promptDelayMs = 0 }) {
-  const state = { model: models[0], effort: efforts[models[0]][0], mode: 'build', prompts: 0 }
+function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 0, effortId = 'effort', modeValues = { plan: 'plan', build: 'build' }, loadOnly = false, collaborationMode = false, resumeLock = 'never' }) {
+  const state = { model: models[0], effort: efforts[models[0]][0], mode: modeValues.build, collaboration: 'default', prompts: 0, closes: 0, loaded: 0, resumeAttempts: 0 }
 
   const configOptions = () => [
     { id: 'model', name: 'Model', type: 'select', currentValue: state.model, options: models.map(value => ({ value, name: value })) },
-    { id: 'effort', name: 'Effort', type: 'select', currentValue: state.effort, options: efforts[state.model].map(value => ({ value, name: value })) },
-    { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: [{ value: 'build', name: 'Build' }, { value: 'plan', name: 'Plan' }] },
+    { id: effortId, name: 'Effort', type: 'select', currentValue: state.effort, options: efforts[state.model].map(value => ({ value, name: value })) },
+    { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: [{ value: modeValues.build, name: 'Build' }, { value: modeValues.plan, name: 'Plan' }] },
+    ...(collaborationMode ? [{ id: 'collaboration_mode', name: 'Collaboration', type: 'select', currentValue: state.collaboration, options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }] : []),
   ]
 
   const send = (write, message) => write(`${JSON.stringify(message)}\n`)
@@ -24,7 +25,7 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0 }) {
     const fail = message => send(write, { jsonrpc: '2.0', id, error: { code: -32602, message } })
     switch (method) {
       case 'initialize':
-        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: false } } } })
+        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: false }, ...(loadOnly ? { loadSession: true } : {}) } } })
         return
       case 'session/new':
         send(write, { jsonrpc: '2.0', id, result: { sessionId: 'ses_stub', configOptions: configOptions() } })
@@ -36,13 +37,18 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0 }) {
           if (!efforts[state.model].includes(state.effort)) state.effort = efforts[state.model][0]
           return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
         }
-        if (params.configId === 'effort') {
+        if (params.configId === effortId) {
           if (!efforts[state.model].includes(params.value)) return fail(`Invalid params: effort not found: ${params.value}`)
           state.effort = params.value
           return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
         }
+        if (params.configId === 'collaboration_mode') {
+          if (params.value !== 'plan' && params.value !== 'default') return fail(`Invalid params: collaboration_mode not found: ${params.value}`)
+          state.collaboration = params.value
+          return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
+        }
         if (params.configId === 'mode') {
-          if (params.value !== 'plan' && params.value !== 'build') return fail(`Invalid params: mode not found: ${params.value}`)
+          if (params.value !== modeValues.plan && params.value !== modeValues.build) return fail(`Invalid params: mode not found: ${params.value}`)
           state.mode = params.value
           return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
         }
@@ -51,11 +57,32 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0 }) {
       case 'session/prompt': {
         state.prompts += 1
         send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })
-        if (promptDelayMs > 0) await new Promise(resolve => setTimeout(resolve, promptDelayMs))
-        send(write, { jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 2 } } })
+        if (silentDelayMs > 0) await new Promise(resolve => setTimeout(resolve, silentDelayMs))
+        if (promptDelayMs > 0) {
+          // 模拟真实后端：长回合里持续流式输出思考，而不是完全静默。
+          const ticks = Math.ceil(promptDelayMs / 30)
+          for (let tick = 0; tick < ticks; tick++) {
+            await new Promise(resolve => setTimeout(resolve, 30))
+            send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '.' } } } })
+          }
+        }
+        send(write, { jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 2, thoughtTokens: 3, cachedReadTokens: 7, cachedWriteTokens: 2 } } })
         return
       }
+      case 'session/resume':
+        state.resumeAttempts += 1
+        if (resumeLock === 'always' || (resumeLock === 'once' && state.resumeAttempts === 1)) {
+          return fail('Invalid request: This Codex session is in use by another Codex client (the Codex app, the CLI or an IDE extension).')
+        }
+        if (loadOnly) return fail('Method not found: session/resume')
+        send(write, { jsonrpc: '2.0', id, result: { sessionId: params.sessionId, configOptions: configOptions() } })
+        return
+      case 'session/load':
+        state.loaded += 1
+        send(write, { jsonrpc: '2.0', id, result: { sessionId: params.sessionId, configOptions: configOptions() } })
+        return
       case 'session/close':
+        state.closes += 1
         send(write, { jsonrpc: '2.0', id, result: {} })
         return
       default:
@@ -139,6 +166,70 @@ test('a prompt streams through to a stop finish', async () => {
   for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
   assert.deepEqual(events.map(event => event.type), ['text-delta', 'usage', 'complete'])
   assert.equal(events.at(-1).stopReason, 'end_turn')
+  assert.equal(events.find(event => event.type === 'usage').usage.reasoningTokens, 3)
+  assert.equal(events.find(event => event.type === 'usage').usage.cacheReadTokens, 7)
+  assert.equal(events.find(event => event.type === 'usage').usage.cacheWriteTokens, 2)
+  await acp.dispose()
+})
+
+test('Codex reasoning_effort config id is really sent to the agent', async () => {
+  const agent = createStubAgent({ models: ['gpt-5-codex'], efforts: { 'gpt-5-codex': ['low', 'high'] }, effortId: 'reasoning_effort' })
+  const acp = new AcpBackendProvider({
+    cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn,
+    id: 'codex', configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
+  })
+  await acp.createSession({ cwd: process.cwd(), model: 'gpt-5-codex', thinking: 'high' })
+  assert.equal(acp.session.model, 'gpt-5-codex')
+  assert.equal(acp.session.thinking, 'high')
+  assert.equal(agent.state.effort, 'high', 'effort must reach the agent, not just local state')
+  await acp.dispose()
+})
+
+test('Codex plan uses collaboration_mode and never touches the permission mode', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low', 'medium', 'high'] },
+    effortId: 'reasoning_effort', modeValues: { plan: 'read-only', build: 'agent' }, collaborationMode: true,
+  })
+  const acp = new AcpBackendProvider({
+    cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex',
+    configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
+    planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },
+  })
+  await acp.createSession({ cwd: process.cwd(), model: 'gpt-6.3-astra' })
+  assert.equal(acp.session.planMode, false)
+  await acp.setPlanMode(true)
+  assert.equal(agent.state.collaboration, 'plan')
+  assert.equal(agent.state.mode, 'agent', 'permission sandbox must not be rewritten by Plan')
+  assert.equal(acp.session.planMode, true)
+  await acp.setPlanMode(false)
+  assert.equal(agent.state.collaboration, 'default')
+  assert.equal(agent.state.mode, 'agent')
+  assert.equal(acp.session.planMode, false)
+  await acp.dispose()
+})
+
+test('resume falls back to session/load when the agent only advertises loadSession', async () => {
+  const agent = createStubAgent({ models: ['gpt-5-codex'], efforts: { 'gpt-5-codex': ['low'] }, loadOnly: true })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  const session = await acp.resumeSession({ backendSessionId: 'ses_existing', cwd: process.cwd() })
+  assert.equal(session.id, 'ses_existing')
+  assert.equal(agent.state.loaded, 1)
+  await acp.dispose()
+})
+
+test('auxiliary promptOnce streams text, reports usage and closes its temporary session', async () => {
+  const agent = createStubAgent({ models: ['gpt-5-codex'], efforts: { 'gpt-5-codex': ['low', 'high'] } })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  const events = []
+  for await (const event of acp.promptOnce({
+    text: 'summarize', signal: new AbortController().signal, model: 'gpt-5-codex', thinking: 'high', cwd: process.cwd(),
+  })) events.push(event)
+  const types = events.map(event => event.type)
+  assert.ok(types.includes('text-delta'), `expected streamed text, got ${types.join(',')}`)
+  assert.equal(events.filter(event => event.type === 'text-delta').map(event => event.text).join(''), 'ok')
+  assert.equal(events.at(-1).type, 'complete')
+  assert.equal(events.at(-1).stopReason, 'end_turn')
+  assert.ok(agent.state.closes >= 1, 'temporary session must be closed')
   await acp.dispose()
 })
 
@@ -155,4 +246,57 @@ test('disposing during a prompt ends it with BRIDGE_CLOSED instead of hanging', 
   await drain
   const complete = events.filter(event => event.type === 'complete').at(-1)
   assert.equal(complete.failure.code, 'BRIDGE_CLOSED')
+})
+
+test('a silent backend is aborted by the stall watchdog instead of hanging for minutes', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] }, silentDelayMs: 500 })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-opencode', spawn: agent.spawn, stallTimeoutMs: 60 })
+  await acp.createSession({ cwd: process.cwd() })
+  const started = Date.now()
+  await assert.rejects(
+    async () => { for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) void event },
+    /没有任何响应/,
+  )
+  assert.ok(Date.now() - started < 400, 'stall guard must fire promptly')
+  await acp.dispose()
+})
+
+test('streaming activity keeps the stall watchdog from firing', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] }, promptDelayMs: 120 })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-opencode', spawn: agent.spawn, stallTimeoutMs: 80 })
+  await acp.createSession({ cwd: process.cwd() })
+  const events = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  assert.equal(events.at(-1).stopReason, 'end_turn')
+  await acp.dispose()
+})
+
+test('a briefly locked Codex session is retried once and then resumes', async () => {
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, resumeLock: 'once' })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  const session = await acp.resumeSession({ backendSessionId: 'ses_locked', cwd: process.cwd() })
+  assert.equal(session.id, 'ses_locked')
+  assert.equal(agent.state.resumeAttempts, 2)
+  await acp.dispose()
+})
+
+test('a session held by another Codex client fails with actionable guidance', async () => {
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, resumeLock: 'always' })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  await assert.rejects(
+    acp.resumeSession({ backendSessionId: 'ses_locked', cwd: process.cwd() }),
+    /仍被其它客户端占用/,
+  )
+  await acp.dispose()
+})
+
+test('a locked session keeps its actionable message even when loadSession is advertised', async () => {
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, resumeLock: 'always', loadOnly: true })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  await assert.rejects(
+    acp.resumeSession({ backendSessionId: 'ses_locked', cwd: process.cwd() }),
+    /仍被其它客户端占用/,
+  )
+  assert.equal(agent.state.loaded, 0, 'must not retry a business error through session/load')
+  await acp.dispose()
 })

@@ -11,6 +11,29 @@ export function isValidPackageName(pkg: string): boolean {
   return PACKAGE_PATTERN.test(pkg)
 }
 
+/** npx / bunx / pnpx 这类启动器：`--version` 报的是包管理器自己的版本，不是后端版本。 */
+export function isLauncherCommand(command: string): boolean {
+  const base = command.replace(/\\/g, '/').split('/').pop()?.toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, '') ?? ''
+  return base === 'npx' || base === 'bunx' || base === 'pnpx' || base === 'pnpm'
+}
+
+/**
+ * 从启动器参数里取固定版本：`npx -y @scope/pkg@2.5.0` → `2.5.0`。
+ *
+ * Codex 默认就是这么起的，固定版本才是「当前实际使用的后端版本」；
+ * 写成 `@latest` 或没有版本号时返回 undefined，由 registry 查询补。
+ */
+export function pinnedPackageVersion(args: readonly string[], packageName: string): string | undefined {
+  if (packageName === '') return undefined
+  for (const arg of args) {
+    if (!arg.startsWith(`${packageName}@`)) continue
+    const version = arg.slice(packageName.length + 1)
+    if (version === '' || version === 'latest') continue
+    if (/^\d+\.\d+\.\d+[\w.+-]*$/.test(version)) return version
+  }
+  return undefined
+}
+
 /** 解析 `--version` 输出里的首个语义化版本。 */
 export function parseVersionOutput(output: string): string | undefined {
   const match = output.trim().split(/\r?\n/).map(line => line.match(/(\d+\.\d+\.\d+[\w.+-]*)/)).find(Boolean)
@@ -145,14 +168,17 @@ export async function checkUpdate(
   manager: 'npm' | 'bun',
   command: string,
   packageName: string,
+  pinnedVersion?: string,
 ): Promise<UpdateCheck> {
-  const probed = await probeVersion(command)
+  // 启动器（npx 等）的 --version 是包管理器版本，探它只会显示一个假的后端版本。
+  const probed = isLauncherCommand(command) ? {} : await probeVersion(command)
   const installed = await installedVersion(manager, packageName)
   const latest = installed.latest ?? (await checkLatest(packageName)).latest
-  const check: UpdateCheck = { ...(probed.version === undefined ? {} : { cliVersion: probed.version }) }
+  const shown = probed.version ?? pinnedVersion
+  const check: UpdateCheck = { ...(shown === undefined ? {} : { cliVersion: shown }) }
   if (installed.current !== undefined) check.packageCurrent = installed.current
   if (latest !== undefined) check.latest = latest
-  const base = installed.current ?? probed.version
+  const base = installed.current ?? shown
   if (latest !== undefined && base !== undefined) {
     check.updateAvailable = compareVersions(latest, base) > 0
   }
