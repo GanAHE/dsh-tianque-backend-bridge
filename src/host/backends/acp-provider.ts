@@ -70,11 +70,30 @@ export interface AcpBackendProviderOptions {
    * 0 表示关闭。正常长任务会持续流式输出思考/工具事件，不会触发。
    */
   stallTimeoutMs?: number
+  /**
+   * DSH 沙箱预设 → 该 agent 的权限模式取值（Codex: read-only / workspace-write /
+   * agent-full-access）。未提供映射的后端不做任何事，保持自己的行为。
+   */
+  sandboxModes?: Readonly<Record<string, string>>
+  /**
+   * 协商的 ACP 协议版本。v2（experimental）能收到 terminal / subagent 等更新变体；
+   * 只支持 v1 的 agent（如 OpenCode）会在 initialize 响应校验上失败，自动回退 v1。
+   */
+  protocol?: 'v1' | 'v2'
 }
 
 interface PendingPermission {
   request: BackendPermissionRequest
   resolve: (response: { outcome: { outcome: 'selected'; optionId: string } } | { outcome: { outcome: 'cancelled' } }) => void
+}
+
+/** v1/v2 连接的结构化子集：两版 SDK 的请求/通知面一致，避免类型union撕裂。 */
+interface AcpConnectionLike {
+  agent: {
+    request(method: string, params: unknown): Promise<any>
+    notify(method: string, params: unknown): Promise<void>
+  }
+  close(): void
 }
 
 interface AgentCapabilitiesLike {
@@ -250,7 +269,7 @@ export function requestDeltaUsage(previous: BackendUsage | undefined, next: Back
 export class AcpBackendProvider implements BackendProvider {
   readonly id: BackendId
   private proc: ChildProcess | undefined
-  private connection: ClientConnection | undefined
+  private connection: AcpConnectionLike | undefined
   private session: BackendSession | undefined
   private configOptions: readonly SessionConfigOption[] | null | undefined
   private agentCapabilities: AgentCapabilitiesLike | undefined
@@ -270,6 +289,8 @@ export class AcpBackendProvider implements BackendProvider {
   private readonly configIds: { model: string; effort: string; mode: string }
   private readonly modeValues: { plan: string; build: string }
   private readonly planOption: { id: string; plan: string; build: string } | undefined
+  private lastSandbox: string | undefined
+  private protocolUsed: 1 | 2 = 1
 
   constructor(private readonly options: AcpBackendProviderOptions) {
     this.id = options.id ?? 'opencode'
@@ -282,8 +303,8 @@ export class AcpBackendProvider implements BackendProvider {
     this.options.resolvePermission = resolver
   }
 
-  private async connect(cwd: string): Promise<ClientConnection> {
-    debug(`connect id=${this.id} cwd=${cwd}`)
+  private async connect(cwd: string, forceV1 = false): Promise<AcpConnectionLike> {
+    debug(`connect id=${this.id} cwd=${cwd} protocol=${forceV1 ? 'v1(fallback)' : this.options.protocol ?? 'v1'}`)
     const spawner = this.options.spawn ?? spawn
     const env = backendEnv(this.options.env)
     const resolved = resolveWindowsCommand(
@@ -302,27 +323,46 @@ export class AcpBackendProvider implements BackendProvider {
     proc.stderr?.on('data', chunk => {
       for (const line of chunk.toString().split(/\r?\n/)) if (line.trim() !== '') this.options.onStderr?.(line)
     })
-    const app = client({ name: 'dsh-tianque-backend-bridge' })
-      .onRequest(methods.client.session.requestPermission, ({ params }) => this.onPermission(params))
-      .onNotification(methods.client.session.update, ({ params }) => {
+    const useV2 = this.options.protocol === 'v2' && !forceV1
+    const sdk = useV2 ? await import('@agentclientprotocol/sdk/experimental/v2') : undefined
+    const factory: any = sdk ?? { client, ndJsonStream }
+    const app = factory.client({ name: 'dsh-tianque-backend-bridge' })
+      .onRequest(methods.client.session.requestPermission, ({ params }: { params: RequestPermissionRequest }) => this.onPermission(params))
+      .onNotification(methods.client.session.update, ({ params }: { params: SessionNotification }) => {
         this.onSessionUpdate(params)
         return Promise.resolve()
       })
-    const connection = app.connect(ndJsonStream(
+    const connection = app.connect(factory.ndJsonStream(
       NodeWritable.toWeb(proc.stdin!) as WritableStream<Uint8Array>,
       NodeReadable.toWeb(proc.stdout!) as ReadableStream<Uint8Array>,
-    ))
-    const initialized = await withTimeout(
-      connection.agent.request(methods.agent.initialize, {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {
-          session: { compaction: true },
-        },
-      }),
-      this.options.startTimeoutMs ?? 120_000,
-    ) as { agentCapabilities?: AgentCapabilitiesLike }
+    )) as AcpConnectionLike
+    let initialized: { agentCapabilities?: AgentCapabilitiesLike; protocolVersion?: number }
+    try {
+      initialized = await withTimeout(
+        connection.agent.request(methods.agent.initialize, {
+          protocolVersion: useV2 ? 2 : PROTOCOL_VERSION,
+          clientCapabilities: {
+            session: { compaction: true },
+          },
+          ...(useV2 ? { info: { name: 'dsh-tianque-backend-bridge', version: '0.2.0' } } : {}),
+        }),
+        this.options.startTimeoutMs ?? 120_000,
+      )
+    } catch (error) {
+      // v2 是 experimental：只支持 v1 的 agent 会在这里失败（响应缺 v2 必需字段等）。
+      // 回退 v1 重建连接，保证 OpenCode 等老 agent 不被升级拖坏。
+      connection.close()
+      proc.stdin?.end()
+      proc.kill('SIGTERM')
+      this.proc = undefined
+      if (!useV2) throw error
+      recordEvent('acp', `v2 initialize failed id=${this.id}; falling back to v1: ${error instanceof Error ? error.message : String(error)}`)
+      return await this.connect(cwd, true)
+    }
+    this.protocolUsed = useV2 && initialized.protocolVersion === 2 ? 2 : 1
+    this.connection = connection
     this.agentCapabilities = initialized.agentCapabilities
-    recordEvent('acp', `connected id=${this.id}`)
+    recordEvent('acp', `connected id=${this.id} protocol=${this.protocolUsed}`)
     debug(`initialized capabilities=${JSON.stringify(initialized.agentCapabilities)}`)
     return connection
   }
@@ -367,7 +407,7 @@ export class AcpBackendProvider implements BackendProvider {
     let sessionId: string | undefined
     try {
       const response = await connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] })
-      sessionId = response.sessionId
+      sessionId = response.sessionId as string
       this.configOptions = response.configOptions
       const modelOption = configOption(response.configOptions, this.configIds.model)
       const effortOption = configOption(response.configOptions, this.configIds.effort)
@@ -393,7 +433,7 @@ export class AcpBackendProvider implements BackendProvider {
   }
 
   /** 探测还没见过的模型的 effort 档位；有上限，避免异常大的模型表拖慢列表刷新。 */
-  private async discoverModelEfforts(connection: ClientConnection, sessionId: string, modelValues: string[]): Promise<void> {
+  private async discoverModelEfforts(connection: AcpConnectionLike, sessionId: string, modelValues: string[]): Promise<void> {
     if (modelValues.length > EFFORT_PROBE_LIMIT) return
     const deadline = Date.now() + EFFORT_PROBE_BUDGET_MS
     for (const value of modelValues) {
@@ -464,7 +504,7 @@ export class AcpBackendProvider implements BackendProvider {
    * 等一小会儿重试一次；仍被占用就给出可操作的提示，而不是裸抛协议错误。
    */
   private async requestResume(
-    connection: ClientConnection,
+    connection: AcpConnectionLike,
     params: { sessionId: string; cwd: string; mcpServers: McpServer[] },
   ): Promise<{ configOptions?: readonly SessionConfigOption[] | null }> {
     try {
@@ -556,6 +596,12 @@ export class AcpBackendProvider implements BackendProvider {
     const responsePromise = this.connection.agent.request(methods.agent.session.prompt, { sessionId: this.session.id, prompt })
     debug(`prompt sent session=${this.session.id}`)
     void responsePromise.then(response => {
+      if (this.protocolUsed === 2) {
+        // v2 的 prompt 响应只带 messageId；stopReason/usage 走 state_update/usage_update。
+        debug(`prompt response(v2) messageId=${String(response.messageId)}`)
+        if (this.context !== undefined) queue.push({ type: 'context', usage: this.context })
+        return
+      }
       recordEvent('acp', `prompt stop=${response.stopReason} model=${this.session?.model ?? ''} thinking=${this.session?.thinking ?? ''}`)
       debug(`prompt response stop=${response.stopReason}`)
       const cumulative = usageFromResponse(response)
@@ -606,7 +652,7 @@ export class AcpBackendProvider implements BackendProvider {
         cwd: input.cwd,
         mcpServers: [],
       })
-      sessionId = response.sessionId
+      sessionId = response.sessionId as string
       this.connection = connection
       this.configOptions = response.configOptions
       this.session = {
@@ -624,6 +670,10 @@ export class AcpBackendProvider implements BackendProvider {
       for (const image of input.images ?? []) prompt.push({ type: 'image', data: image.data, mimeType: image.mimeType })
       const responsePromise = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt })
       void responsePromise.then(result => {
+        if (this.protocolUsed === 2) {
+          debug(`promptOnce response(v2) messageId=${String(result.messageId)}`)
+          return
+        }
         const usage = requestDeltaUsage(undefined, usageFromResponse(result))
         if (usage !== undefined) {
           this.usage = usage
@@ -664,10 +714,48 @@ export class AcpBackendProvider implements BackendProvider {
     const queue = this.queue
     if (queue === undefined) return
     const event = this.convertUpdate(notification.update)
-    if (event !== undefined) queue.push(event)
+    if (event !== undefined) {
+      queue.push(event)
+      // v2 的回合结束走 state_update(idle)，不在 prompt 响应里；这里负责收尾。
+      if (event.type === 'complete') queue.close()
+    }
   }
 
   private convertUpdate(update: SessionUpdate): BackendEvent | undefined {
+    // Codex 等 agent 会发标准 union 之外/变体的更新：能投影的投影，投影不了的留调试
+    // 痕迹，不再静默丢弃（排查「界面少了一块」时要有线索）。
+    const extra = update as unknown as {
+      sessionUpdate?: string
+      plan?: { type?: string; entries?: unknown[]; content?: string }
+      entries?: unknown[]
+      terminalId?: string
+      toolCallId?: string
+      data?: unknown
+      content?: unknown
+    }
+    // v2 变体（v1 类型 union 里没有）：流式终端 / 工具内容增量投影成 tool-update。
+    if (extra.sessionUpdate === 'terminal_output_chunk' && extra.terminalId !== undefined) {
+      return { type: 'tool-update', callId: extra.terminalId, result: extra.data }
+    }
+    if (extra.sessionUpdate === 'tool_call_content_chunk' && extra.toolCallId !== undefined) {
+      return { type: 'tool-update', callId: extra.toolCallId, result: extra.content }
+    }
+    if (extra.sessionUpdate === 'state_update') {
+      const state = update as unknown as { state?: string; stopReason?: string }
+      if (state.state === 'idle') return { type: 'complete', stopReason: state.stopReason ?? 'end_turn' }
+      return undefined
+    }
+    if (extra.sessionUpdate === 'plan_update') {
+      const entries = extra.plan?.type === 'items'
+        ? extra.plan.entries ?? []
+        : extra.plan?.type === 'markdown' && typeof extra.plan.content === 'string'
+          ? [{ content: extra.plan.content, status: 'pending' }]
+          : extra.entries ?? []
+      return { type: 'plan', entries }
+    }
+    if (extra.sessionUpdate === 'subagent_spawned' || extra.sessionUpdate === 'subagent_update' || extra.sessionUpdate === 'subagent_state_update') {
+      return { type: 'subagent', subagent: update }
+    }
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
         return update.content.type === 'text' ? { type: 'text-delta', text: update.content.text } : undefined
@@ -699,6 +787,7 @@ export class AcpBackendProvider implements BackendProvider {
         this.configOptions = update.configOptions
         return undefined
       default:
+        debug(`unprojected session update ${String((update as { sessionUpdate?: string }).sessionUpdate)} id=${this.id}`)
         return undefined
     }
   }
@@ -802,6 +891,23 @@ export class AcpBackendProvider implements BackendProvider {
   /** 该 agent 的取值是否代表 Plan（规划模式）。 */
   private isPlanValue(value: string): boolean {
     return value === this.planConfig().plan
+  }
+
+  /** 把 DSH 沙箱预设落到 agent 的权限模式；映射缺失或值相同则不动。 */
+  async setPermissionSandbox(sandbox: string): Promise<void> {
+    const value = this.options.sandboxModes?.[sandbox]
+    if (value === undefined || this.connection === undefined || this.session === undefined) return
+    if (this.lastSandbox === sandbox) return
+    try {
+      await this.applyConfigOption(this.configIds.mode, value)
+      this.lastSandbox = sandbox
+      recordEvent('acp', `sandbox ${sandbox} -> mode ${value} id=${this.id}`)
+    } catch (error) {
+      // 后端不接受该模式时不能静默：DSH 预设与后端实际权限不一致是安全问题。
+      const reason = error instanceof Error ? error.message : String(error)
+      recordEvent('acp', `sandbox ${sandbox} (mode ${value}) rejected id=${this.id}: ${reason}`)
+      this.options.onStderr?.(`[${this.id}] DSH 权限预设 ${sandbox} 无法映射到后端模式 ${value}：${reason}`)
+    }
   }
 
   async setPlanMode(enabled: boolean): Promise<void> {

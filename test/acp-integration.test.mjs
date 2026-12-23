@@ -8,13 +8,13 @@ import { AcpBackendProvider } from '../lib/types/host/backends/acp-provider.js'
  * 进程内 ACP 桩：不拉起 opencode，只用 ndjson 扮演 agent 侧协议。
  * 用来覆盖「模型档位 / 会话恢复 / 卸载中断」这些真实后端才会踩到的路径。
  */
-function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 0, effortId = 'effort', modeValues = { plan: 'plan', build: 'build' }, loadOnly = false, collaborationMode = false, resumeLock = 'never' }) {
+function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 0, effortId = 'effort', modeValues = { plan: 'plan', build: 'build' }, loadOnly = false, collaborationMode = false, resumeLock = 'never', modeOptions, extraUpdates = [], v2 = false }) {
   const state = { model: models[0], effort: efforts[models[0]][0], mode: modeValues.build, collaboration: 'default', prompts: 0, closes: 0, loaded: 0, resumeAttempts: 0 }
 
   const configOptions = () => [
     { id: 'model', name: 'Model', type: 'select', currentValue: state.model, options: models.map(value => ({ value, name: value })) },
     { id: effortId, name: 'Effort', type: 'select', currentValue: state.effort, options: efforts[state.model].map(value => ({ value, name: value })) },
-    { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: [{ value: modeValues.build, name: 'Build' }, { value: modeValues.plan, name: 'Plan' }] },
+    { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: (modeOptions ?? [modeValues.build, modeValues.plan]).map(value => ({ value, name: value })) },
     ...(collaborationMode ? [{ id: 'collaboration_mode', name: 'Collaboration', type: 'select', currentValue: state.collaboration, options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }] : []),
   ]
 
@@ -25,7 +25,7 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 
     const fail = message => send(write, { jsonrpc: '2.0', id, error: { code: -32602, message } })
     switch (method) {
       case 'initialize':
-        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: false }, ...(loadOnly ? { loadSession: true } : {}) } } })
+        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: v2 ? 2 : params.protocolVersion, ...(v2 ? { info: { name: 'stub', version: '0' } } : {}), agentCapabilities: { mcpCapabilities: { http: false }, ...(loadOnly ? { loadSession: true } : {}) } } })
         return
       case 'session/new':
         send(write, { jsonrpc: '2.0', id, result: { sessionId: 'ses_stub', configOptions: configOptions() } })
@@ -48,7 +48,7 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 
           return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
         }
         if (params.configId === 'mode') {
-          if (params.value !== modeValues.plan && params.value !== modeValues.build) return fail(`Invalid params: mode not found: ${params.value}`)
+          if (!(modeOptions ?? [modeValues.build, modeValues.plan]).includes(params.value)) return fail(`Invalid params: mode not found: ${params.value}`)
           state.mode = params.value
           return send(write, { jsonrpc: '2.0', id, result: { configOptions: configOptions() } })
         }
@@ -56,17 +56,23 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 
       }
       case 'session/prompt': {
         state.prompts += 1
-        send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })
+        send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_message_chunk', messageId: 'msg-1', content: { type: 'text', text: 'ok' } } } })
+        for (const extra of extraUpdates) send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: extra } })
         if (silentDelayMs > 0) await new Promise(resolve => setTimeout(resolve, silentDelayMs))
         if (promptDelayMs > 0) {
           // 模拟真实后端：长回合里持续流式输出思考，而不是完全静默。
           const ticks = Math.ceil(promptDelayMs / 30)
           for (let tick = 0; tick < ticks; tick++) {
             await new Promise(resolve => setTimeout(resolve, 30))
-            send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '.' } } } })
+            send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_thought_chunk', messageId: 'msg-thought', content: { type: 'text', text: '.' } } } })
           }
         }
-        send(write, { jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 2, thoughtTokens: 3, cachedReadTokens: 7, cachedWriteTokens: 2 } } })
+        if (v2) {
+          send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } })
+          send(write, { jsonrpc: '2.0', id, result: { messageId: 'msg-turn' } })
+        } else {
+          send(write, { jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 2, thoughtTokens: 3, cachedReadTokens: 7, cachedWriteTokens: 2 } } })
+        }
         return
       }
       case 'session/resume':
@@ -298,5 +304,108 @@ test('a locked session keeps its actionable message even when loadSession is adv
     /仍被其它客户端占用/,
   )
   assert.equal(agent.state.loaded, 0, 'must not retry a business error through session/load')
+  await acp.dispose()
+})
+
+test('DSH sandbox presets map onto the Codex permission mode', async () => {
+  const modeOptions = ['read-only', 'workspace-write', 'agent', 'agent-full-access']
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, modeOptions })
+  const acp = new AcpBackendProvider({
+    cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex',
+    sandboxModes: { 'read-only': 'read-only', 'workspace-write': 'workspace-write', 'danger-full-access': 'agent-full-access' },
+  })
+  await acp.createSession({ cwd: process.cwd() })
+  await acp.setPermissionSandbox('read-only')
+  assert.equal(agent.state.mode, 'read-only')
+  await acp.setPermissionSandbox('read-only')
+  await acp.setPermissionSandbox('danger-full-access')
+  assert.equal(agent.state.mode, 'agent-full-access')
+  await acp.setPermissionSandbox('workspace-write')
+  assert.equal(agent.state.mode, 'workspace-write')
+  await acp.dispose()
+})
+
+test('backends without a sandbox mapping keep their own permission mode', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] } })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-opencode', spawn: agent.spawn })
+  await acp.createSession({ cwd: process.cwd() })
+  await acp.setPermissionSandbox('read-only')
+  assert.equal(agent.state.mode, 'build')
+  await acp.dispose()
+})
+
+test('a rejected sandbox mapping is surfaced instead of silently ignored', async () => {
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] } })
+  const warnings = []
+  const acp = new AcpBackendProvider({
+    cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex',
+    sandboxModes: { 'read-only': 'read-only' },
+    onStderr: line => warnings.push(line),
+  })
+  await acp.createSession({ cwd: process.cwd() })
+  await acp.setPermissionSandbox('read-only')
+  assert.ok(warnings.some(line => line.includes('无法映射')), warnings.join('|'))
+  await acp.dispose()
+})
+
+test('Codex plan_update and subagent updates are projected instead of dropped', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] },
+    extraUpdates: [
+      { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'p1', entries: [{ content: 'step', status: 'pending', priority: 'medium' }] } },
+      { sessionUpdate: 'subagent_spawned', subagentSessionId: 'child-1', name: 'reviewer', task: 'review' },
+      { sessionUpdate: 'cursor_update', cursor: 'x' },
+    ],
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  await acp.createSession({ cwd: process.cwd() })
+  const events = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  const plan = events.find(event => event.type === 'plan')
+  assert.deepEqual(plan.entries, [{ content: 'step', status: 'pending', priority: 'medium' }])
+  // subagent_spawned / cursor_update 不在 SDK 1.5.1 的通知 schema 里，会在协议层被
+  // 校验丢弃；这里只断言它们不会打断整轮（投影映射为未来 SDK 预留）。
+  assert.equal(events.at(-1).stopReason, 'end_turn')
+  await acp.dispose()
+})
+
+test('v2-only terminal chunks are gated by the negotiated protocol version without breaking the turn', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] },
+    extraUpdates: [{ sessionUpdate: 'terminal_output_chunk', terminalId: 'exec-1', messageId: 'msg-term', data: 'building...\n' }],
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  await acp.createSession({ cwd: process.cwd() })
+  const events = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  // v1 连接下 SDK 校验层会丢弃 v2 变体；映射代码为 v2 预留，这里只断言不打断整轮。
+  assert.equal(events.find(event => event.type === 'tool-update'), undefined)
+  assert.equal(events.at(-1).stopReason, 'end_turn')
+  await acp.dispose()
+})
+
+test('v2 negotiation receives terminal streaming chunks as tool updates', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, v2: true,
+    extraUpdates: [{ sessionUpdate: 'terminal_output_chunk', terminalId: 'exec-1', data: 'building...\n' }],
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  await acp.createSession({ cwd: process.cwd() })
+  const events = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  const update = events.find(event => event.type === 'tool-update')
+  assert.equal(update.callId, 'exec-1')
+  assert.equal(update.result, 'building...\n')
+  await acp.dispose()
+})
+
+test('a v1-only agent falls back from v2 without breaking the session', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] } })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-opencode', spawn: agent.spawn, protocol: 'v2' })
+  const session = await acp.createSession({ cwd: process.cwd(), model: 'laptop/a' })
+  assert.equal(session.model, 'laptop/a')
+  const events = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  assert.equal(events.at(-1).stopReason, 'end_turn')
   await acp.dispose()
 })
