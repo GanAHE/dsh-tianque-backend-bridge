@@ -14,6 +14,7 @@ import {
   type ControlOmpProvidersArgs,
   type ControlOmpProvidersResult,
   type ControlOmpMemoryArgs,
+  type ControlDetectResult,
   type ControlProbeResult,
   type ControlStatus,
   type ControlUpdateResult,
@@ -61,6 +62,8 @@ export interface ControlServiceOptions {
   diagnostics: () => Promise<ControlDiagnosticsResult>
   /** 连接自检：拉起后端读一次模型目录（不写会话、不改配置）。 */
   probe?: (backend: BackendId) => Promise<ControlProbeResult>
+  /** 本机安装自动识别（只读扫描，不拉起后端会话）。 */
+  detect?: () => Promise<ControlDetectResult>
   /** OMP 配置读写（列表 / 写入 / 重置）。 */
   ompConfig: OmpConfigControl
   /** OMP 可用模型清单（供模型/角色配置 UI 用；缺省为空）。 */
@@ -246,6 +249,10 @@ export class ControlService {
         return { id: request.id, ok: true, data: await this.status(request.args?.backend) }
       case 'diagnostics':
         return { id: request.id, ok: true, data: await this.options.diagnostics() }
+      case 'detect': {
+        if (this.options.detect === undefined) throw new Error('当前宿主不支持安装识别')
+        return { id: request.id, ok: true, data: await this.options.detect() }
+      }
       case 'probe': {
         const backend = request.args?.backend
         if (backend === undefined) throw new Error('probe 需要 backend 参数')

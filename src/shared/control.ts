@@ -73,7 +73,7 @@ export interface ControlDeleteResult {
   note?: string
 }
 
-export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'probe' | 'ompConfig' | 'ompProviders' | 'ompMemory'
+export type ControlAction = 'status' | 'conflicts' | 'update' | 'sessions' | 'delete' | 'prebind' | 'diagnostics' | 'probe' | 'detect' | 'ompConfig' | 'ompProviders' | 'ompMemory'
 
 /** 连接自检：拉起一次后端并读模型目录，验证命令 / 登录 / 协议是否真的可用。 */
 export interface ControlProbeResult {
@@ -241,6 +241,26 @@ export interface ControlOmpMemoryResult {
   note?: string
 }
 
+/** 本机安装自动识别（Orca 式：先识别桌面/CLI，再给出可用建议与阻塞项）。 */
+export interface ControlBackendDetection {
+  id: string
+  installed: boolean
+  kind?: 'cli' | 'desktop' | 'both'
+  cliPath?: string
+  desktopPath?: string
+  version?: string
+  authConfigured?: boolean
+  usable: boolean
+  blockers: string[]
+  suggested?: { command: string; args?: string[]; homeDir?: string }
+  config?: { provider?: string; baseUrl?: string; model?: string; catalog?: string; catalogMissing?: boolean }
+}
+
+export interface ControlDetectResult {
+  scannedAt: string
+  backends: ControlBackendDetection[]
+}
+
 /** 诊断导出：可直接保存成文件的 JSON 文本。 */
 export interface ControlDiagnosticsResult {
   filename: string
@@ -287,6 +307,7 @@ export type ControlResponseData =
   | ControlDeleteResult
   | ControlPrebindResult
   | ControlProbeResult
+  | ControlDetectResult
   | ControlDiagnosticsResult
   | ControlOmpConfigResult
   | ControlOmpProvidersResult
