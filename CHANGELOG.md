@@ -2,6 +2,159 @@
 
 本项目从 `0.0.7` 起记录变更。发布前必须通过 `npm run check`（类型 + 测试 + 构建 + 产物校验）。
 
+## 0.2.0 — 2026-12-23
+
+### 新增：Codex 成为一等后端，三后端（OMP / OpenCode / Codex）统一管理
+
+- Codex 配置项：`enabled`（默认关闭）、`command`、`args`、`cwd`、`homeDir`、
+  `contextWindows`、`update`；不再藏在 CCGUI legacy 循环里借用 OpenCode 的工作目录，
+  也不再 `noModelDiscovery`（模型目录现在真的会进 DSH 选择器）。
+- 设置页新增 Codex Tab：启用开关、命令与参数、工作目录、数据目录、上下文窗口覆盖、
+  更新包与包管理器、版本与更新、后端会话列表；概览改为三后端计数。
+- Codex 协议适配（对真实适配器握手验证后确定）：默认 `codex-acp@2.16.1`；思考档位用
+  `reasoning_effort`（low/medium/high/xhigh/max/ultra/persistent）；DSH Plan →
+  `collaboration_mode=plan`，普通轮 `default`，权限沙箱 `mode` 不被 Plan 改写
+  （`planOption` 可配置，OpenCode 仍用 mode=plan/build）；`session/resume` 不支持时按
+  `loadSession` 能力回退 `session/load`；新增 ACP `promptOnce`，压缩摘要 / 标题用独立
+  临时会话执行并流式返回文本，不再命中 `UNSUPPORTED_OPTION`。
+  注：`codex-acp@2.5.0` 不公布 `reasoning_effort`，故默认版本升到 2.16.1。
+- 新增开发期自检脚本 `scripts/smoke-codex-acp.mjs`：对真实适配器做
+  initialize / session/new / set_config_option / close，打印能力与 config option。
+- ACP usage 兼容标准字段 `thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`
+  与 OpenCode 旧字段，Codex 的推理与缓存 token 不再丢失。
+- 不再宣称未实现的 `elicitation.form` 客户端能力（没有对应 handler，会让 agent 的请求
+  落到 method-not-found）。
+- Codex 会话目录：读 `session_index.jsonl` + `sessions/YYYY/MM/DD/rollout-*.jsonl`，
+  给出标题 / cwd / 模型 / 文件路径；索引缺失时按 rollout 枚举；删除同时清索引行。
+- Codex 历史导入：解析 rollout 的 `response_item` 消息（用户 `input_text`、助手
+  `output_text`），跳过 reasoning / 工具调用 / AGENTS.md 与环境注入内容。
+- 连接自检：新增 `probe` 控制动作与配置页「测试连接」，拉起一次后端读模型目录，
+  返回模型数或失败原因（未注册 / 未登录 / 超时），不发送对话。
+- 版本探测：npx / bunx 等启动器不再探 `--version`（那是包管理器版本），改用参数里的
+  固定版本；未配包名时明确提示而不是显示假版本。
+- 模型发现失败留痕：`BackendRegistry.modelDiscoveryErrors()` 进诊断包与事件日志。
+- OpenCode 上下文窗口覆盖现在可在配置页编辑（此前只有 host 配置项，UI 写不进去）；
+  JSON 编辑器带本地草稿与正整数校验，不会把敲到一半的文本弹回去。
+- 涉及文件：`src/index.ts`、`src/shared/control.ts`、`src/host/control.ts`、
+  `src/host/tooling.ts`、`src/host/session-catalog.ts`、`src/host/history.ts`、
+  `src/host/backend/registry.ts`、`src/host/backends/acp-provider.ts`、`src/client/index.tsx`；
+  新增 / 扩展测试：`test/backend-config.test.mjs`、`test/acp-integration.test.mjs`、
+  `test/session-catalog.test.mjs`、`test/history.test.mjs`、`test/tooling.test.mjs`、
+  `test/model-cache.test.mjs`、`test/control-endpoint.test.mjs`。
+
+### 优化：Codex 品牌图标、配置页排版，以及真实自检暴露的两个健壮性问题
+
+- 图标：Codex 改用 OpenAI 官方标识（simple-icons CC0 路径），不再用「CX」字母方块；
+  会话徽标 / 设置页 / 概览 chip 统一生效。
+- 配置页排版：字段网格改 `auto-fit minmax(240px,1fr)` 且顶对齐；启动参数与上下文窗口
+  覆盖占整行、等宽字体、不换行（`wrap=off`），不再把包名折成两行；「应用」按钮与说明
+  同行；更新包名标签缩短、说明下沉；概览里未启用的后端显示「未启用 + 启用保存后重载
+  插件生效」，不再是一个误导的「—」。
+- 静默看门狗（真实自检发现）：Codex 网关报错时适配器会内部重试约 200 秒，DSH 侧原先
+  跟着干等。现在 ACP prompt / promptOnce 连续 120 秒没有任何事件即取消本轮并给出可读
+  失败（`stallTimeoutMs` 可配，0 关闭）；正常长回合持续流式输出思考/工具事件，不会误杀。
+- 会话锁重试（真实自检发现）：Codex 会话被桌面 / CLI / IDE 占用时 resume 报
+  "in use by another Codex client"。现在等 1.5 秒重试一次；仍占用则提示「先在那边关闭
+  会话或退出客户端」，而不是裸抛协议错误。`session/load` 回退只针对「不支持 resume」，
+  业务错误不再被换个方法重试并覆盖掉提示。
+- 新增开发期自检脚本 `scripts/selftest-codex-backend.mjs`：用插件自己的 provider 对真实
+  适配器跑 模型发现 / 档位 / Plan / prompt / promptOnce / resume，逐阶段隔离失败。
+  实测结论：发现 12 个模型且都带 effort 档位、createSession/setPlanMode/resume 锁提示
+  均通过；**真实 prompt 目前被上游网关以 Internal error 拒绝**（与桥无关），桥的错误
+  路径验证为「按看门狗时限失败、不挂起」。
+- 涉及文件：`src/client/index.tsx`、`src/host/backends/acp-provider.ts`、
+  `test/acp-integration.test.mjs`、`scripts/selftest-codex-backend.mjs`、
+  `THIRD-PARTY-NOTICES.md`。
+
+
+### 新增：DSH 权限预设映射到 Codex 权限沙箱
+
+- 问题：外部进程不受 DSH sandbox 约束；Codex 默认 `mode=agent` 会自行放行写/执行，
+  DSH 的只读预设只拦 `session/request_permission`，后端不发起请求时只读就形同虚设。
+- 修复：`PermissionBridge.specOf` 暴露会话当前预设规格；adapter 每轮（含复用 provider）
+  调 `setPermissionSandbox`；ACP provider 按 `sandboxModes` 映射到 agent 的权限模式
+  （Codex：read-only → read-only、workspace-write → workspace-write、
+  danger-full-access → agent-full-access），值相同短路、映射缺失不动、被拒绝时
+  记事件并向 stderr 告警（权限不一致是安全问题，不能静默）。
+- Plan 仍走 `collaboration_mode`，不会改写权限沙箱。
+- 涉及文件：`src/host/backend/permission-bridge.ts`、`adapter.ts`、
+  `src/host/backends/acp-provider.ts`、`src/index.ts`；扩展
+  `test/acp-integration.test.mjs`、`test/permission-preset.test.mjs`。
+
+### 修复：Codex 计划更新不再静默丢弃，未投影更新留调试痕迹
+
+- `plan_update`（items / markdown）投影为 plan 事件；`subagent_*` 预留投影映射。
+- 其余未投影的更新（terminal / compaction / cursor / session_info 等）写调试日志，
+  排查「界面少了一块」时有线索，不再静默 return undefined。
+- 已知限制：SDK 1.5.1 的通知 schema 不含 `subagent_spawned` / `cursor_update` /
+  `terminal_output_chunk` 等变体，协议层校验即丢弃；升级 ACP SDK 后映射才会生效。
+- 涉及文件：`src/host/backends/acp-provider.ts`；扩展 `test/acp-integration.test.mjs`。
+
+### 新增：Codex 本机配置摘要进入连接自检与诊断
+
+- 真实排障发现：Codex 的 `Internal error` 常来自本机 `config.toml`（自定义上游、
+  `model_catalog_json` 指向的文件缺失），裸协议错误无法定位。
+- 新增 `readCodexConfigSummary` / `formatCodexConfigSummary`：只读 model /
+  model_provider / 对应 base_url / catalog 是否存在，不读任何凭据；probe 失败原因
+  附带该摘要，诊断包 `extra.codex.config`  likewise 暴露。
+- 涉及文件：`src/host/codex-config.ts`、`src/index.ts`；新增 `test/codex-config.test.mjs`。
+
+### 新增：后端安装自动识别与一键启用（Orca 式「先识别、再兼容到可用」）
+
+- 新增 `detect` 控制动作与 `src/host/detect.ts`：打开设置页自动扫一次 PATH、npm 全局
+  shim、已知 exe 路径、Codex 桌面安装（WindowsApps 列目录被拒时退回 Appx 包查询）与
+  登录状态；区分 **CLI / 桌面 / 两者**，给出可用判定、阻塞项与一键配置建议。
+- 设置页每个后端卡片头显示识别胶囊（已识别 桌面/CLI/桌面+CLI + 版本 / 未识别到安装），
+  阻塞项就地列出（未登录、catalog 缺失等），并提供「使用检测到的配置并启用」按钮，
+  自动填 command/args/homeDir 并打开开关——用户不再手填路径。
+- 概览芯片同步显示识别到的形态（桌面 / CLI / 桌面+CLI）。
+- 本机实测：OMP CLI 19.8.6、OpenCode CLI 2.4.1、Codex **桌面**（无独立 CLI），
+  并正确报出 `model_catalog_json` 缺失这一阻塞项。
+- 涉及文件：`src/host/detect.ts`、`src/host/control.ts`、`src/shared/control.ts`、
+  `src/index.ts`、`src/client/index.tsx`；新增 `test/detect.test.mjs`。
+
+### 修复：打包回归测试不再经 prepack 无限递归
+
+- `test/packaging.test.mjs` 用 `npm pack --dry-run --ignore-scripts --json` 校验包内容
+  （运行产物 / locale / patch / 文档齐全、开发脚本与测试不进包、客户端版本注入一致）；
+  不加 `--ignore-scripts` 会触发 prepack → check → 本测试 → pack 的递归挂起。
+
+### 重构：ACP SDK 升级 1.5.1 → 2.16.0
+
+- 1.5.1 的通知 schema 不含 terminal / subagent / cursor / state 等变体，协议校验层直接
+  丢弃；2.16.0 覆盖这些变体，为流式终端输出与子代理投影铺路。
+- 真实 OpenCode 链路复测通过（43 模型 / 建会话 / 一轮 prompt / usage / end_turn）；
+  新增 `scripts/probe-opencode.mjs` 作为可复跑的链路自检。
+- v1 协商下 v2 变体仍会被校验层丢弃（协议门控），映射代码为 v2 预留；测试据此断言
+  「不打断整轮」而非假装有投影。
+
+### 新增：流式工具增量投影到工具卡
+
+- `terminal_output_chunk` / `tool_call_content_chunk` 投影为 `tool-update`；
+  tool journal 对已声明的工具卡追加部分结果（保留映射等最终结果），无主增量忽略，
+  不造孤儿卡片。长命令执行时界面能持续看到输出，而不是整轮空白。
+- 涉及文件：`src/host/backends/acp-provider.ts`、`src/host/backend/tool-journal.ts`；
+  扩展 `test/acp-integration.test.mjs`、`test/tool-journal.test.mjs`。
+
+### 新增：Codex 协商 ACP v2，流式终端与回合结束语义对齐
+
+- 实测 codex-acp 2.16 接受 protocolVersion 2；OpenCode 只支持 v1（v2 客户端校验其
+  initialize 响应会失败）。新增 `protocol` 选项：Codex 走 v2，失败自动回退 v1 重建连接，
+  OpenCode 等保持 v1 不受影响。
+- v2 语义差异已对齐：prompt 响应只带 messageId，回合结束走 `state_update(idle)`
+  （带 stopReason），用量走 usage_update；v1 路径行为不变。
+- v2 下 `terminal_output_chunk` / `tool_call_content_chunk` 真正到达并投影为工具卡增量；
+  子代理 `subagent_update` 不再被协议层丢弃。
+- 涉及文件：`src/host/backends/acp-provider.ts`、`src/index.ts`；扩展
+  `test/acp-integration.test.mjs`（v2 投影 / v1 回退 / v1 门控三条用例）。
+
+### 新增：子代理投影为工具卡
+
+- DSH 没有原生子代理事件；`subagent` 事件投影成一张「subagent:<name>」工具卡：
+  spawn/running 声明（任务作参数），idle/completed/failed 收尾；收尾后再 running
+  视为恢复，重新声明。重复 running 不重复声明。
+- 涉及文件：`src/host/backend/tool-journal.ts`；扩展 `test/tool-journal.test.mjs`。
+
 ## 0.1.0 — 2026-12-23
 
 

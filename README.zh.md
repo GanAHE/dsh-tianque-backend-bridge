@@ -1,10 +1,10 @@
 # dsh-tianque-backend-bridge
 
-为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）或 `OpenCode`（`opencode acp`），之后界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计。模型、思考档位、Plan 模式与权限请求在两侧互通；另提供后端会话导入、后端版本与更新检查、独立配置控制台，只增加适配层，不改 DSH 原生交互。
+为 DSH 会话接入外部 agent 后端（Oh My Pi、OpenCode/ACP、Codex/ACP）：新建会话时选定固定后端——`DSH Native`、`OMP`（`omp --mode rpc-ui`）、`OpenCode`（`opencode acp`）或 `Codex`（`codex-acp`），之后界面仍是 DSH 原生会话、模型选择器、权限入口与底部统计。模型、思考档位、Plan 模式与权限请求在两侧互通；另提供后端会话导入、后端版本与更新检查、独立配置控制台，只增加适配层，不改 DSH 原生交互。
 
 ## 状态
 
-当前为 `0.1.0`。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。
+当前为 `0.2.0`。外部后端进程不受 DSH sandbox 限制；工具桥、OMP extension 和模型 provider 兼容性仍可能调整。Codex 默认关闭，启用后需重载插件 / 重启 DSH 才会注册路由。
 
 建议验证环境：DSH `0.2.2-rc.5`、OMP `19.4.0`、OpenCode `2.4.1`。
 
@@ -73,20 +73,25 @@ dsh --profile bridge-test --dump-config
 
 已实现：
 
-- 配置页按后端分 Tab（OMP / OpenCode / 通用），会话列表懒加载（展开才查询）
+- 配置页按后端分 Tab（OMP / OpenCode / Codex / 通用），会话列表懒加载（展开才查询）
 - 后端版本显示、更新检查（npm / bun 映射可配）、执行更新（固定白名单命令，活动会话时禁用）；npx 启动的后端按参数里的固定版本显示版本，不再把 npm 自己的版本当后端版本
 - 连接自检：配置页「测试连接」拉起一次后端读模型目录，直接给出模型数或失败原因（命令不存在 / 未登录 / 握手超时），不发送对话
-- 后端会话管理：列表、打开为新会话（已绑定则跳转）、删除（后端 + DSH 会话都删，带确认弹窗）
-- 打开既有后端会话时导入历史：把 OMP / OpenCode 会话尾部的真实对话（最近 60 条、单条 8 千字、总计 12 万字以内）按 DSH 事件模型写成 turn/step + 用户/助手消息，界面不再是空白新会话；会话标题回填成后端标题，会话顶部有一张上下文提示卡写明来源与导入条数；导入失败也会在会话里写明原因
+- 安装自动识别：打开设置页自动识别 OMP / OpenCode / Codex 的本机安装（PATH、npm 全局、Codex 桌面 Appx 包），区分 CLI / 桌面 / 两者，列出阻塞项（未登录、config catalog 缺失等）并给「使用检测到的配置并启用」一键按钮；概览芯片同步显示识别形态
+- 后端会话管理：OMP / OpenCode / Codex 列表、打开为新会话（已绑定则跳转）、删除（后端 + DSH 会话都删，带确认弹窗）；Codex 读 `~/.codex/session_index.jsonl` 与 `sessions/YYYY/MM/DD/rollout-*.jsonl`，删除同时清索引行
+- 打开既有后端会话时导入历史：把 OMP / OpenCode / Codex 会话尾部的真实对话（最近 60 条、单条 8 千字、总计 12 万字以内）按 DSH 事件模型写成 turn/step + 用户/助手消息，界面不再是空白新会话；会话标题回填成后端标题，会话顶部有一张上下文提示卡写明来源与导入条数；导入失败也会在会话里写明原因
 - 诊断导出：设置页「通用 → 诊断」一键下载 JSON（版本、脱敏后的配置、各模型真实档位与上下文窗口、会话绑定、最近 400 条关键事件、debug.log 尾部），不需要开调试环境变量
 - 控制通道：host 在 `127.0.0.1:39400`（被占用时顺延 10 个端口）起本地 HTTP 端点，client 直接 `fetch` 同步取结果；不写插件配置、不轮询
 - DSH LlmAdapter 后端路由：设计标识 `tianque-omp` / `tianque-opencode` / `tianque-claude` / `tianque-kimi` / `tianque-codex` / `tianque-pi` / `tianque-codebuddy`
 - 三层命名：设计标识 `tianque-*`、内部规范 key（`omp`、`pi`…）、CCGUI 迁移别名 `cli-*`（只存在于识别层，不进 `sessions.json`）
 - `cli-*` 旧会话默认接管（无开关）；与其他插件路由冲突时在配置页提示，不静默跳过
 - 通用 ACP provider：模型、effort、plan/build、权限、文本/思考、usage/context（opencode 与 legacy agent 共用）
-- ACP 健壮性：prompt / promptOnce 连续 120 秒无任何事件即中止并报错（上游重试不再让 DSH 干等，`stallTimeoutMs` 可配）；会话被其它客户端占用时重试一次并给出可操作提示；`session/resume` 不支持时按 `loadSession` 能力回退 `session/load`；压缩摘要 / 标题等辅助请求用独立临时会话执行
-- ACP usage 兼容标准字段（`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`）与 OpenCode 旧字段，推理与缓存 token 不丢
-- 连接自检：配置页「测试连接」拉起一次后端读模型目录，直接给出模型数或失败原因（命令不存在 / 未登录 / 握手超时），不发送对话；模型发现失败原因进诊断包，不再静默空目录
+- Codex 一等 ACP 后端：可配置 command / args / cwd / 数据目录 / contextWindows / 更新包；默认关闭，启用后进入 DSH 模型目录与统一权限 / 工具桥。默认 `npx -y @agentclientprotocol/codex-acp@2.16.1`（已真实握手验证：ACP v1、`loadSession`、`session/resume`、HTTP MCP 均可用）
+- Codex 映射按实测 config option 走：思考档位 `reasoning_effort`（low/medium/high/xhigh/max/ultra/persistent），DSH Plan → `collaboration_mode=plan`（普通轮 `default`）；权限沙箱 `mode`（read-only/workspace-write/agent/agent-full-access）留给 Codex 自己，Plan 不会顺手放宽或收紧权限。`codex-acp@2.5.0` 不公布 `reasoning_effort`，所以默认版本取 2.16.1
+- 权限对齐：DSH 权限预设每轮映射到 Codex 权限沙箱（read-only / workspace-write / danger-full-access → read-only / workspace-write / agent-full-access），只读预设不再依赖后端主动发起审批；映射被后端拒绝时告警而非静默
+- ACP 通用兜底：`session/resume` 不被支持时按 `loadSession` 能力回退 `session/load`；上下文压缩 / 标题等辅助请求用独立临时 ACP 会话执行并流式返回文本，不再报 UNSUPPORTED_OPTION
+- ACP SDK 2.16 + 按后端协商协议：Codex 走 v2（流式终端 / 子代理更新真正到达，回合结束走 state_update），OpenCode 等保持 v1；v2 失败自动回退 v1，流式终端输出投影到工具卡（长命令不再整轮空白）
+- ACP 健壮性：prompt / promptOnce 连续 120 秒无任何事件即中止并报错（上游重试不再让 DSH 干等，`stallTimeoutMs` 可配）；Codex 会话被其它客户端占用时重试一次并给出「先在那边关闭会话」的可操作提示
+- 开发期自检：`node scripts/smoke-codex-acp.mjs` 只做握手与 config option 探测；`node scripts/selftest-codex-backend.mjs` 用插件自己的 provider 跑模型发现 / 档位 / Plan / prompt / promptOnce / resume（会消耗极少量额度）
 - ACP usage 兼容标准字段（`thoughtTokens` / `cachedReadTokens` / `cachedWriteTokens`）与 OpenCode 旧字段，Codex 的推理与缓存 token 不再被丢掉
 - 模型发现失败留痕：失败原因进诊断包（`modelDiscoveryErrors`）与事件日志，不再静默留下空目录
 - OpenCode 模型上下文窗口：ACP 只给 id/name，宿主从 `~/.cache/opencode/models.json`（models.dev 缓存）与 `~/.config/opencode/opencode.json` 的 `provider.<id>.models.<id>.limit.context` 补齐，供 DSH 计算压缩预算；也可用 `opencode.contextWindows`（模型 id → 窗口）显式覆盖。三个来源都没有该模型时会退回「无窗口」，切换模型时的压缩会直接失败，需要补 opencode 侧 `limit.context`
