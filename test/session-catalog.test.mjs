@@ -69,3 +69,4 @@ test('prebind keeps one binding per backend session', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+

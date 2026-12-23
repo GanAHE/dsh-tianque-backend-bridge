@@ -54,7 +54,7 @@ async function readHeadLines(path: string, maxBytes = HEAD_BYTES): Promise<strin
 }
 
 /** 桥/宿主注入的内容块，不能当作会话标题。 */
-const INJECTED_TEXT = /^(<|DSH skill catalog|system-reminder|Today:|user:)/i
+const INJECTED_TEXT = /^(<|DSH skill catalog|system-reminder|Today:|user:|# AGENTS\.md)/i
 
 /** 是否为桥/宿主注入的伪用户内容（标题推导与历史导入共用同一判定）。 */
 export function isInjectedUserText(text: string): boolean {

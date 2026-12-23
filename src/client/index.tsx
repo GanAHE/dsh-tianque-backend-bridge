@@ -2,13 +2,10 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, use
 import type { Context } from '@deepseek-ai/cordis'
 import { BACKEND_LABELS, backendOfProvider, type BackendId } from '../shared/routes.js'
 import { CONTROL_PORT_BASE, CONTROL_PORT_COUNT } from '../shared/control.js'
-import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlOmpProviderInfo, ControlOmpProvidersArgs, ControlOmpProvidersResult, ControlOmpUpstreamProvider, ControlPrebindResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
+import type { ControlDiagnosticsResult, ControlOmpConfigEntry, ControlOmpConfigResult, ControlOmpModelInfo, ControlOmpProviderInfo, ControlOmpProvidersArgs, ControlOmpProvidersResult, ControlOmpUpstreamProvider, ControlPrebindResult, ControlProbeResult, ControlRequest, ControlResponse, ControlSessionEntry, ControlSessionList, ControlStatus } from '../shared/control.js'
 
 import { OmpConsole } from './omp-console.js'
-
-declare const __PLUGIN_VERSION__: string
-
-const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ === 'string' ? __PLUGIN_VERSION__ : 'dev'
+import { PLUGIN_VERSION } from './version.js'
 
 interface UpdateMapping {
   manager: string
@@ -20,6 +17,7 @@ interface BackendSettings {
   enabled: boolean
   command: string
   cwd: string
+  contextWindows?: Record<string, number>
   overlayPath?: string
   sessionsDir?: string
   dataDir?: string
@@ -101,6 +99,8 @@ interface WorkspacesLike {
   list: {
     getSnapshot(): { items?: readonly WorkspaceViewLike[] } | readonly WorkspaceViewLike[] | undefined
   }
+  /** 注册（或幂等返回）一个目录对应的 Workspace；旧版宿主可能缺失。 */
+  create?(input: { path: string }): Promise<WorkspaceViewLike>
 }
 
 /** Windows 路径大小写不敏感；客户端环境未必有 process，做存在性守卫。 */
@@ -108,8 +108,10 @@ const IS_WIN32 = typeof process !== 'undefined' && process.platform === 'win32'
 
 /** 路径归一化：去首尾空白与尾部分隔符；Windows 下转小写。用于 Workspace 目录匹配。 */
 function normalizePath(value: string): string {
-  const trimmed = value.trim().replace(/[\\/]+$/, '')
-  return IS_WIN32 ? trimmed.toLowerCase() : trimmed
+  const normalized = value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  // 浏览器里 process 可能不存在，不能只靠 IS_WIN32：盘符路径 / UNC 也必须按 Windows 规则比较。
+  const windowsPath = IS_WIN32 || /^[A-Za-z]:\//.test(normalized) || normalized.startsWith('//')
+  return windowsPath ? normalized.toLowerCase() : normalized
 }
 
 /** 从宽松快照（数组或 { items }）读取 Workspace 列表。 */
@@ -195,7 +197,6 @@ interface ControlPanel {
 const DEEPSEEK_PATH = 'M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.494 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.822 2.48 2.914.392.051.625.177.891.672-.802.09-2.155.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c-.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z'
 const OMP_PATH = 'M10 14h44v9H43v33h-9V23h-9v22h-9V23H10z'
 const OPENCODE_PATH = 'M16 6H8v12h8V6zm4 16H4V2h16v20z'
-
 const BACKEND_STYLES: Record<BackendId, { tint: string; border: string; accent: string }> = {
   dsh: { tint: 'color-mix(in srgb, #4D6BFE 10%, transparent)', border: 'color-mix(in srgb, #4D6BFE 26%, transparent)', accent: '#4D6BFE' },
   omp: { tint: 'color-mix(in srgb, #D946EF 11%, transparent)', border: 'color-mix(in srgb, #D946EF 28%, transparent)', accent: '#A21CAF' },
@@ -1170,15 +1171,22 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
       }
       console.debug(`[tianque-backend-bridge] openEntry: creating session for ${entry.backendSessionId}`)
       // 优先落进与后端目录匹配的 Workspace：侧边栏按 Workspace 成员关系分组，
-      // 命中即把导入的会话直接放进对应分组；找不到或失败时沿用原创建路径。
-      const connect = uiWorkspace.connectWorkspace
+      // 命中即把导入的会话直接放进对应分组；没有匹配的目录时直接注册新 Workspace。
+      // 注意 connectWorkspace 必须作为对象方法调用（保留 this），解构后调用会丢 this。
+      const canConnect = typeof uiWorkspace.connectWorkspace === 'function'
       let workspaceId: string | undefined
-      if (entry.cwd !== undefined && workspaces !== undefined && connect !== undefined) {
+      if (entry.cwd !== undefined && workspaces !== undefined && canConnect) {
         try {
           const target = normalizePath(entry.cwd)
           workspaceId = workspaceItems(workspaces.list.getSnapshot())
             .find(item => typeof item.path === 'string' && normalizePath(item.path) === target)?.workspaceId
-        } catch {
+          if (workspaceId === undefined && typeof workspaces.create === 'function') {
+            const created = await workspaces.create({ path: entry.cwd })
+            workspaceId = created.workspaceId
+            console.debug(`[tianque-backend-bridge] openEntry: created workspace ${workspaceId} for ${entry.cwd}`)
+          }
+        } catch (reason) {
+          console.debug(`[tianque-backend-bridge] openEntry: workspace resolve/create failed: ${reason instanceof Error ? reason.message : String(reason)}`)
           workspaceId = undefined
         }
       }
@@ -1193,10 +1201,10 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
         }
       }
       let dshSessionId: string
-      if (workspaceId !== undefined && connect !== undefined) {
+      if (workspaceId !== undefined && canConnect) {
         try {
           dshSessionId = await Promise.race([
-            connect(workspaceId),
+            uiWorkspace.connectWorkspace!(workspaceId),
             wait(15_000).then(() => { throw new Error('创建会话超时，请重试') }),
           ])
           console.debug(`[tianque-backend-bridge] openEntry: connected ${dshSessionId} in workspace ${workspaceId}`)
@@ -1530,6 +1538,68 @@ function ConfigTextField({ value, type = 'string', placeholder, onCommit, style 
   )
 }
 
+/**
+ * 模型 id → 上下文窗口的 JSON 编辑器。
+ *
+ * 直接在受控 textarea 里 JSON.parse 会把用户敲到一半的文本弹回去，
+ * 所以这里保留本地草稿，校验通过后才写回配置。
+ */
+function ContextWindowsField({ value, onCommit }: {
+  value: Record<string, number> | undefined
+  onCommit: (value: Record<string, number>) => void
+}) {
+  const text = JSON.stringify(value ?? {}, null, 2)
+  const [draft, setDraft] = useState(text)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    setDraft(JSON.stringify(value ?? {}, null, 2))
+    setError('')
+  }, [value])
+  const apply = (): void => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(draft)
+    } catch (reason) {
+      setError(`JSON 解析失败：${reason instanceof Error ? reason.message : String(reason)}`)
+      return
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setError('需要一个 JSON 对象：{"模型 id": 窗口 token 数}')
+      return
+    }
+    const windows: Record<string, number> = {}
+    for (const [key, raw] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+        setError(`「${key}」的上下文窗口必须是正整数`)
+        return
+      }
+      windows[key] = raw
+    }
+    setError('')
+    onCommit(windows)
+    setDraft(JSON.stringify(windows, null, 2))
+  }
+  return (
+    <div style={{ display: 'grid', gap: 6 }}>
+      <textarea
+        style={{ ...inputStyle, minHeight: 64, fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 12, resize: 'vertical', whiteSpace: 'pre', overflowX: 'auto' }}
+        rows={3}
+        wrap="off"
+        value={draft}
+        onChange={event => setDraft(event.target.value)}
+        spellCheck={false}
+        placeholder={'{"gpt-5-codex": 400000}'}
+      />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <button type="button" className="tq-act" disabled={draft === text} onClick={apply}>应用</button>
+        {error === ''
+          ? <span style={cardHintStyle}>ACP 不公布窗口时用它补压缩预算；留空表示不覆盖。</span>
+          : <span role="alert" style={{ fontSize: 11, color: '#e5484d' }}>{error}</span>}
+      </div>
+    </div>
+  )
+}
+
 /** 数组/对象配置输入：JSON 文本 + 应用按钮。 */
 function ConfigJsonField({ value, onCommit }: {
   value: unknown
@@ -1638,6 +1708,19 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
   const isOmp = backend === 'omp'
   const entry = settings[backend]
   const backendStyles = BACKEND_STYLES[backend]
+  const [probing, setProbing] = useState(false)
+  const [probeResult, setProbeResult] = useState<ControlProbeResult>()
+  const runProbe = async (): Promise<void> => {
+    setProbing(true)
+    setProbeResult(undefined)
+    try {
+      setProbeResult(await control.request<ControlProbeResult>('probe', { backend }, 30_000))
+    } catch (error) {
+      setProbeResult({ backend, ok: false, models: 0, elapsedMs: 0, error: error instanceof Error ? error.message : String(error) })
+    } finally {
+      setProbing(false)
+    }
+  }
   return (
     <>
       <section style={cardStyle}>
@@ -1653,7 +1736,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
             />
           </span>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 16px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px 16px', alignItems: 'start' }}>
           <label style={labelStyle}>可执行文件
             <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
           </label>
@@ -1674,8 +1757,9 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
               <input style={inputStyle} value={entry.dataDir ?? ''} onChange={event => onPatch({ dataDir: event.target.value })} placeholder="留空使用默认 ~/.local/share/opencode" />
             </label>
           )}
-          <label style={labelStyle}>更新包名（可选，配置后开放更新检查与执行）
+          <label style={labelStyle}>更新包名
             <input style={inputStyle} value={entry.update.package} onChange={event => onPatch({ update: { ...entry.update, package: event.target.value } })} placeholder={isOmp ? '例如 @oh-my-pi/pi-coding-agent' : '例如 @opencode/cli'} />
+            <span style={cardHintStyle}>填写后开放更新检查与执行；留空只显示版本。</span>
           </label>
           <label style={labelStyle}>包管理器
             <select style={inputStyle} value={entry.update.manager} onChange={event => onPatch({ update: { ...entry.update, manager: event.target.value } })}>
@@ -1683,6 +1767,28 @@ function BackendTab({ backend, panel, control, settings, onPatch, uiWorkspace, w
               <option value="bun">bun</option>
             </select>
           </label>
+          {isOmp ? null : (
+            <label style={{ ...labelStyle, gridColumn: '1 / -1' }}>上下文窗口覆盖（模型 id → token 数）
+              <ContextWindowsField value={entry.contextWindows} onCommit={next => onPatch({ contextWindows: next })} />
+            </label>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
+          <button type="button" style={buttonStyle} disabled={probing} onClick={() => void runProbe()}>
+            {probing ? '自检中…' : '测试连接'}
+          </button>
+          {probeResult === undefined ? (
+            <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
+              拉起一次后端并读取模型目录，验证命令、登录与协议是否可用（不发送对话）。
+            </span>
+          ) : probeResult.ok ? (
+            <span role="status" style={{ fontSize: 12, color: '#16a34a' }}>
+              连接正常 · 发现 {probeResult.models} 个模型 · {probeResult.elapsedMs} ms
+              {probeResult.models === 0 ? '（后端未公布模型，请检查登录或配置）' : ''}
+            </span>
+          ) : (
+            <span role="alert" style={{ fontSize: 12, color: '#e5484d' }}>连接失败：{probeResult.error ?? '未知原因'}</span>
+          )}
         </div>
       </section>
 
@@ -1844,7 +1950,7 @@ export function ConfigSection({ panel, control, services }: {
           </span>
         </div>
         <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary, #555)', fontSize: 12, lineHeight: '18px' }}>
-          新建会话时选择后端，首次发送后固定；DSH 原生界面、权限与统计保持不变。
+          新建会话时选择后端，首次发送后固定；DSH 原生界面、权限与统计保持不变。启用或修改命令后需重载插件 / 重启 DSH 才会注册新后端。
         </p>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', borderTop: '1px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.18))', paddingTop: 12 }}>
           <div style={{ display: 'grid', gap: 4, paddingRight: 18, ...statDividerStyle }}>
@@ -1866,12 +1972,15 @@ export function ConfigSection({ panel, control, services }: {
           <div style={{ display: 'grid', gap: 4, paddingLeft: 18 }}>
             <b style={statNumberStyle}>
               <span style={statDotStyle(BACKEND_STYLES[tab === 'opencode' ? 'opencode' : 'omp'].accent)} />
-              {stats.version ?? '—'}
+              {tab !== 'general' && !settings[tab].enabled ? '未启用' : (stats.version ?? '—')}
             </b>
             <span style={statLabelStyle}>
-              {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本
+               {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : 'omp']} 当前版本
               {stats.updateAvailable === true ? (
                 <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11, fontWeight: 600, marginLeft: 6 }}>有新版本</span>
+              ) : null}
+              {tab !== 'general' && !settings[tab].enabled ? (
+                <span style={{ marginLeft: 6, color: 'var(--dsw-alias-label-tertiary, #777)' }}>启用保存后重载插件生效</span>
               ) : null}
             </span>
           </div>
@@ -2058,6 +2167,7 @@ export function apply(ctx: Context): void {
         { op: 'set', path: ['opencode', 'command'], value: value.opencode.command },
         { op: 'set', path: ['opencode', 'cwd'], value: value.opencode.cwd },
         { op: 'set', path: ['opencode', 'dataDir'], value: value.opencode.dataDir },
+        { op: 'set', path: ['opencode', 'contextWindows'], value: value.opencode.contextWindows ?? {} },
         { op: 'set', path: ['opencode', 'update'], value: value.opencode.update },
         { op: 'set', path: ['tools', 'enabled'], value: value.tools.enabled },
         { op: 'set', path: ['tools', 'allow'], value: value.tools.allow },

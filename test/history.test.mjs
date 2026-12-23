@@ -185,3 +185,4 @@ test('OpenCode history reads text parts in message order', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
