@@ -166,6 +166,23 @@ async function listOmpSessions(options: SessionCatalogOptions): Promise<ControlS
   return { backend: 'omp', sessions }
 }
 
+/** OpenCode 2.6 使用 session_v2、session_message 和 session_part。 */
+export function hasOpenCodeTable(db: import('node:sqlite').DatabaseSync, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+}
+
+function openCodeModel(value: string | null): string | undefined {
+  if (!value) return undefined
+  if (!value.startsWith('{')) return value
+  try {
+    const model = JSON.parse(value)
+    const id = model.id ?? model.modelID
+    return typeof id === 'string' && model.providerID ? model.providerID + '/' + id : undefined
+  } catch {
+    return undefined
+  }
+}
+
 interface OpenCodeSessionRow {
   id: string
   title: string | null
@@ -190,8 +207,10 @@ async function listOpenCodeSessions(options: SessionCatalogOptions): Promise<Con
     return { backend: 'opencode', sessions: [], error: `无法打开 OpenCode 数据库：${error instanceof Error ? error.message : String(error)}` }
   }
   try {
+    const table = hasOpenCodeTable(db, 'session_v2') ? 'session_v2' : 'session'
     const rows = db.prepare(
-      `SELECT id, title, directory, time_updated, model, time_archived FROM session ORDER BY time_updated DESC LIMIT 200`,
+      'SELECT id, title, directory, time_updated, model, time_archived FROM ' + table +
+      ' WHERE COALESCE(time_archived, 0) = 0 ORDER BY time_updated DESC LIMIT 200',
     ).all() as unknown as OpenCodeSessionRow[]
     return {
       backend: 'opencode',
@@ -202,7 +221,7 @@ async function listOpenCodeSessions(options: SessionCatalogOptions): Promise<Con
           title: row.title ?? '',
           ...(row.directory === null ? {} : { cwd: row.directory }),
           ...(row.time_updated === null ? {} : { updatedAt: new Date(row.time_updated).toISOString() }),
-          ...(row.model === null ? {} : { model: row.model }),
+          ...(row.model === null ? {} : { model: openCodeModel(row.model) }),
         })),
     }
   } catch (error) {
@@ -435,16 +454,29 @@ export class BackendSessionCatalog {
       const dbPath = join(this.options.opencodeDataDir ?? defaultOpenCodeDataDir(), 'opencode.db')
       try {
         const { DatabaseSync } = await import('node:sqlite')
+        await stat(dbPath)
         const db = new DatabaseSync(dbPath)
         try {
-          db.exec('BEGIN')
-          for (const table of ['message', 'part', 'todo', 'session']) {
-            db.prepare(`DELETE FROM ${table} WHERE ${table === 'session' ? 'id' : 'session_id'} = ?`).run(backendSessionId)
+          db.exec('PRAGMA foreign_keys = ON')
+          db.exec('BEGIN IMMEDIATE')
+          const v2 = hasOpenCodeTable(db, 'session_v2')
+          if (v2) {
+            const busy = db.prepare('SELECT time_busy, time_idle FROM session_v2 WHERE id = ?').get(backendSessionId)
+            if (Number(busy?.time_busy ?? 0) > Number(busy?.time_idle ?? 0)) throw new Error('会话仍在运行，请先停止')
           }
+          const tables = v2 ? ['session_part', 'session_message', 'session_inbox', 'session_asset'] : ['part', 'message', 'todo']
+          for (const table of tables) {
+            if (hasOpenCodeTable(db, table)) db.prepare('DELETE FROM ' + table + ' WHERE session_id = ?').run(backendSessionId)
+          }
+          if (hasOpenCodeTable(db, 'event_sequence')) {
+            db.prepare('DELETE FROM event_sequence WHERE aggregate_id = ?').run(backendSessionId)
+          }
+          const deleted = db.prepare(v2 ? 'DELETE FROM session_v2 WHERE id = ?' : 'DELETE FROM session WHERE id = ?').run(backendSessionId)
+          if (!deleted.changes) throw new Error('未找到目标会话')
           db.exec('COMMIT')
           backendDeleted = true
         } catch (error) {
-          db.exec('ROLLBACK')
+          if (db.isTransaction) db.exec('ROLLBACK')
           note = `OpenCode 记录删除失败：${error instanceof Error ? error.message : String(error)}`
         } finally {
           db.close()

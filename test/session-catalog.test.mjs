@@ -158,3 +158,28 @@ test('Codex delete removes the rollout file and its index row', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('OpenCode v2 supports listing, history, busy guard and deleting one session', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { readOpenCodeHistory } = await import('../lib/types/host/history.js')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-oc-v2-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const db = new DatabaseSync(join(root, 'opencode.db'))
+  db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY,title TEXT,directory TEXT,model TEXT,time_updated INTEGER,time_archived INTEGER,time_busy INTEGER,time_idle INTEGER)")
+  db.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER,type TEXT,data TEXT)")
+  db.exec("CREATE TABLE session_part (session_id TEXT,message_id TEXT,ordinal INTEGER,type TEXT,data TEXT)")
+  db.exec("INSERT INTO session_v2 VALUES ('s','demo','/',NULL,3,NULL,1,2), ('busy','active','/',NULL,2,NULL,3,1)")
+  db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?)').run('u','s',1,'user',JSON.stringify({text:'问题'}))
+  db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?)').run('a','s',2,'assistant',JSON.stringify({model:{id:'m'}}))
+  for (const ordinal of [2, 1]) db.prepare('INSERT INTO session_part VALUES (?,?,?,?,?)').run('s','a',ordinal,'text',JSON.stringify({type:'text',text:'答'+ordinal}))
+  db.close()
+  const catalog = new BackendSessionCatalog(new BackendSessionStore(join(root, 'sessions.json')), { opencodeDataDir: root })
+  assert.equal((await catalog.list('opencode')).sessions.length, 2)
+  assert.deepEqual(await readOpenCodeHistory(root, 's'), [
+    { role: 'user', text: '问题' }, { role: 'assistant', text: '答1\n答2', model: 'm' },
+  ])
+  assert.equal((await catalog.deleteBackendSession('opencode', 'busy')).backendDeleted, false)
+  assert.equal((await catalog.deleteBackendSession('opencode', 's')).backendDeleted, true)
+  assert.deepEqual(await readOpenCodeHistory(root, 's'), [])
+  assert.deepEqual((await catalog.list('opencode')).sessions.map(entry => entry.backendSessionId), ['busy'])
+})

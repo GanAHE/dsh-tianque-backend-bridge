@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { resolveWindowsCommand } from '../windows-command.js'
 import { Readable as NodeReadable, Writable as NodeWritable } from 'node:stream'
 import {
@@ -349,6 +349,9 @@ export class AcpBackendProvider implements BackendProvider {
     debug(`connect id=${this.id} cwd=${cwd} protocol=${forceV1 ? 'v1(fallback)' : this.options.protocol ?? 'v1'}`)
     const spawner = this.options.spawn ?? spawn
     const env = backendEnv(this.options.env)
+    if (this.id === 'opencode' && this.options.env?.OPENCODE_DB) {
+      mkdirSync(dirname(this.options.env.OPENCODE_DB), { recursive: true })
+    }
     const resolved = resolveWindowsCommand(
       this.options.command ?? 'opencode',
       this.options.args ?? ['acp'],

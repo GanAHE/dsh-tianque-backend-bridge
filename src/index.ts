@@ -334,6 +334,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       return new Acp({
         id: 'opencode',
         command: resolveOpenCodeCommand(options.command),
+        ...(options.dataDir ? { env: { ...process.env, OPENCODE_DB: join(options.dataDir, 'opencode.db') } } : {}),
         cwd: options.cwd,
         stallTimeoutMs: options.stallTimeoutMs,
         onStderr: line => {
@@ -412,7 +413,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       id: 'opencode',
       cacheKey: () => {
         const options = current().opencode
-        return JSON.stringify([resolveOpenCodeCommand(options.command), options.cwd])
+        return JSON.stringify([resolveOpenCodeCommand(options.command), options.cwd, options.dataDir])
       },
       create: () => makeProvider('opencode'),
     })

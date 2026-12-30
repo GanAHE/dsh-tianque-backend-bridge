@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { BACKEND_LABELS, designRouteOf, type BackendId } from '../shared/routes.js'
 import { bridgeNotice } from './backend/notice.js'
-import { findCodexSessionFile, isInjectedUserText } from './session-catalog.js'
+import { findCodexSessionFile, hasOpenCodeTable, isInjectedUserText } from './session-catalog.js'
 
 /**
  * 后端会话历史导入。
@@ -191,7 +191,8 @@ export async function readCodexHistory(file: string): Promise<HistoryEntry[]> {
 interface OpenCodeMessageRow {
   id: string
   message: string
-  part: string
+  part: string | null
+  role?: string
 }
 
 /** OpenCode 数据库 → 历史消息（只取 text 分片，跳过工具与推理分片）。 */
@@ -200,27 +201,37 @@ export async function readOpenCodeHistory(dataDir: string, sessionId: string): P
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(dbPath, { readOnly: true })
   try {
-    const rows = db.prepare(
-      `SELECT m.id AS id, m.data AS message, p.data AS part
+    const rows = db.prepare(hasOpenCodeTable(db, 'session_message')
+      ? `SELECT m.id AS id, m.type AS role, m.data AS message, p.data AS part
+           FROM session_message m LEFT JOIN session_part p
+             ON p.message_id = m.id AND p.session_id = m.session_id AND p.type = 'text'
+          WHERE m.session_id = ? AND m.type IN ('user', 'assistant')
+          ORDER BY m.seq, p.ordinal`
+      : `SELECT m.id AS id, m.data AS message, p.data AS part
          FROM message m JOIN part p ON p.message_id = m.id
         WHERE m.session_id = ? AND json_extract(p.data, '$.type') = 'text'
         ORDER BY m.time_created ASC, p.time_created ASC, p.id ASC`,
     ).all(sessionId) as unknown as OpenCodeMessageRow[]
     const grouped = new Map<string, { role: 'user' | 'assistant'; texts: string[]; model?: string }>()
     for (const row of rows) {
-      let message: { role?: string; modelID?: string } = {}
-      let part: { type?: string; text?: string } = {}
+      let message: { role?: string; modelID?: string; model?: { id?: string }; text?: string }
+      let part: { type?: string; text?: string }
       try {
-        message = JSON.parse(row.message) as { role?: string; modelID?: string }
-        part = JSON.parse(row.part) as { type?: string; text?: string }
+        message = JSON.parse(row.message)
+        part = row.part === null ? {} : JSON.parse(row.part)
       } catch {
         continue
       }
-      if (message.role !== 'user' && message.role !== 'assistant') continue
-      if (part.type !== 'text' || typeof part.text !== 'string') continue
+      const role = row.role ?? message?.role
+      if (role !== 'user' && role !== 'assistant') continue
+      // v2 用户正文直接在 message.data，助手正文按 ordinal 存储在 session_part。
+      const text = row.role === 'user' && message.text ? message.text : part?.text
+      if (typeof text !== 'string') continue
+      if (row.role === 'user' && message.text && grouped.has(row.id)) continue
+      const model = message.modelID ?? message.model?.id
       const current = grouped.get(row.id)
-        ?? { role: message.role, texts: [], ...(typeof message.modelID === 'string' && message.modelID !== '' ? { model: message.modelID } : {}) }
-      current.texts.push(part.text)
+        ?? { role, texts: [] as string[], ...(typeof model === 'string' && model !== '' ? { model } : {}) }
+      current.texts.push(text)
       grouped.set(row.id, current)
     }
     const entries: HistoryEntry[] = []
