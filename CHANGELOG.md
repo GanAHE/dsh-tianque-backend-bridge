@@ -4,6 +4,129 @@
 
 ## 0.2.0 — 2026-12-23
 
+### 修复：OMP 控制台与面板配色接入 DSH 主题变量
+
+- 旧版写死一套深色配色（#161719 一类），DSH 亮色主题下面板整块显示为黑底。
+- 配色全部改走 `--dsw-alias-*` 主题变量，随 DSH 亮色 / 暗色主题自动切换；
+  操作按钮、活动态、错误态与「确认应用 / 添加 / 保存」文字色同步对齐。
+
+### 新增：三后端静默超时按后端可配，审批等待不计入
+
+- OMP / OpenCode / Codex 的对话与辅助请求默认静默 120 秒后中止；各后端设置中的
+  `stallTimeoutMs` 按毫秒配置，0 表示关闭静默超时。
+- 等待 DSH 审批的时间不计入静默超时，长时间审批不再被误杀。
+
+### 修复：OpenCode 2.6 会话目录与历史导入兼容，删除会话改为解绑归档
+
+- OpenCode 兼容旧版数据库与 2.6 的 `session_v2` / `session_message` / `session_part`
+  表；列表过滤已归档会话，模型字段按 `provider/id` 解析；设置的数据目录传给 ACP 进程。
+- 后端会话删除：确认后删除后端记录，成功后解绑并归档对应的 DSH 会话（旧版后端与
+  DSH 会话同时删除）。
+- Codex rollout 改读 session_meta 的真实线程 id（fork 文件名后缀不可靠），并行
+  句柄限流并按修改时间排序。
+
+### 修复：工具卡按会话与调用 ID 隔离，ACP 投影拆分并加运行锁与超时
+
+- 工具日志改按 `[sessionId, callId]` 记录，跨会话相同 callId 不再互相覆盖；空结果不写入。
+- ACP 投影拆分为独立模块（`acp-projection.ts`）：v2 终端增量与退出快照按终端引用
+  关联，UTF-8 分片用 StringDecoder 拼接；v2 只提供上下文占用时不再推算输入 / 输出 /
+  缓存分项。新增投影单测与 resume id 回归测试。
+- ACP 会话请求加运行锁与超时（session.new / resume / load 默认 60 秒，close / delete
+  3 秒）；v2 模型档位探测的 set_config_option 补 `type`，不再 Invalid params 退回。
+
+### 修复：权限对齐收紧，单次授权只允许单次操作
+
+- 移除会话内「始终允许」缓存：DSH 单次授权只放行本次操作，不再自动扩展为 always。
+- 新建、恢复及后续轮次在发送前检查权限模式，映射失败停止本轮。
+- OMP 审批选项解析区分单次 / 始终（allow / reject × once / always），支持
+  reject_always；stdin 错误直接失败本轮而非挂住。
+
+### 修复：OMP 会话恢复携带当前模型，适配器并发与落盘健壮性
+
+- OMP `switch_session` 带上 DSH 当前选择的 provider + modelId，模型从 models.yml
+  改名后恢复会话不再报「Could not restore model」。
+- 同一后端会话并发执行加锁；注册表串行落盘，避免较早快照覆盖并发会话的新绑定。
+- promptOnce 流内联处理权限事件；dropProvider 清理会话级缓存；event-translator
+  捕获 error 事件；绑定回写实际 thinking 档位；OMP Plan 注入提示词约束说明。
+
+### 修复：测试连接改用表单草稿，而不是已保存的旧配置
+
+- 现象：配置页填好检测到的命令（node.exe + npx-cli.js），还没点底部的「保存」就点
+  「测试连接」→ 报的却是已保存的 `command: npx` 的 `spawn npx ENOENT`，看起来「改了也没用」。
+- 修复：客户端 probe 请求带上当前表单的后端配置（`draft`）；宿主 `settingsWithDraft`
+  把它合并进本次临时 provider 的构造（不写回、不影响已保存配置），Codex 配置摘要也用
+  草稿的 homeDir。保存后仍需重载插件才能注册路由（这一点不变）。
+
+### 修复：交付卡片路径只认真实普通文件（曾出现 `//`、`/\` 等垃圾卡片）
+
+- 实测旧逻辑把正文里的 `//`、`/\` 这类目录根当成了已存在路径 → 生成 `path: "/\"` 的
+  交付卡片。现在 `collectFilePaths` 只接受 `statSync(...).isFile()` 的真实文件、
+  拒绝以斜杠结尾的目录，并把路径统一成正斜杠、按不区分大小写去重；
+  linkify 同样改为「只链接真实普通文件」。
+
+### 修复：未闭合 tool-call 的存量会话修复（step/end leaves unresolved tool call）
+
+- 隔离验证用 DSH 加载路径校验器 `assertReleasedV4Relationships` 复现：会话在
+  `step/end` 处有未闭合调用 → 整份历史拒绝加载。
+- 扩展 `scripts/repair-session-log.mjs`：在出问题的 step/end 之前插入一条 isError 的
+  tool/result，后续 seq 与所有引用（sourceEventSeqs / surfaceOp / messageSeqs /
+  shadowedSeqs / shadowedRange）整体后移；`audit-session-logs.mjs` 增加 unresolved 检测。
+- 已对用户那份岛会话执行修复（插入 2 条，备份 `.bak-1798255658479`），复验通过 DSH
+  加载校验器；全量 108 份会话审计 0 损坏。
+- 另观察到 12 份旧会话的 `user/message` replacement 缺 sourceEventSeqs（非本插件写入，
+  桥接不写 user/message），未改动。
+
+### 修复：ACP v2 路径按真实 v2 契约归一（codex-acp 2.16 实测）
+
+上一版「Codex 协商 v2」只在 v1 形状的桩上测过；对真实 codex-acp 2.16 的 v2
+initialize / session/new / set_config_option / request_permission 逐条对照后，发现并修复：
+
+- **能力字段位置**：v2 的 initialize 响应是 `capabilities.session.*`（不是 `agentCapabilities`），
+  且 `mcp.http`、`delete` 都是「对象存在即支持」。归一后「测试连接」正确显示 HTTP MCP 可用，
+  并在支持 delete 时真的删除模型探测用的临时会话（旧代码 `delete === true` 永远不成立）。
+- **配置项字段名**：v2 的 SessionConfigOption 用 `configId`（v1 是 `id`）。旧代码找不到
+  model / reasoning_effort / collaboration_mode → v2 Codex 模型目录为空、切模型与 Plan 静默失效。
+- **set_config_option 的 type**：v2 要求 `type: 'id' | 'boolean'`，codex-acp v2 缺了直接
+  Invalid params；现在按选项类型发送。
+- **权限请求形状**：v2 是 `{title, description?, subject}`（不是 v1 的 `toolCall`）——
+  旧代码读 `params.toolCall.toolCallId` 会抛 TypeError，用户永远等不到批准。现在 tool_call /
+  command 两种 subject 都能映射到 DSH 审批。
+- **usage_update 可空**：v2 的 `used/size` 是 nullish，现在只在都是有限数字时更新上下文占用。
+- 实测（隔离 CODEX_HOME，真实 codex-acp@2.16.1 + v2）：probe「协议 v2；HTTP MCP 可用」、
+  listModels 12 个模型（带档位）、createSession(model+thinking)、setPlanMode(true/false) 全部通过。
+
+### 修复：回合中断时未闭合的 tool-call 会写坏会话历史
+
+- 会话校验（`assertReleasedV4Relationships`，加载路径）在 step/end、turn/end 要求所有已声明
+  的 tool-call 都已闭合；后端在工具执行中被取消 / 崩溃 / 插件卸载时，桥接留下未闭合的调用，
+  step/end 被 SessionFormatError 拒绝，整份历史随后无法加载。
+- 修复：流结束（正常 / 异常 / 取消）一律调用 `BackendToolJournal.settlePending(sessionId)`，
+  给仍打开的调用补一条 isError 的 tool/result；`deliverables/presented` 写入失败也会保证
+  present 的 tool/result 一定落盘。
+- 测试：journal 单测（settlePending / 跨会话隔离）+ adapter 级（中断后必须闭合、正常完成不重复闭合）。
+
+### 修复：浮空 Promise 拒绝会触发 DSH fatal（unhandledRejection）
+
+- DSH 的 `installFailLoud` 把 unhandledRejection 视同 fatal 并退出进程。`void this.cancel()`、
+  `void provider.dispose()`、`void forwardSteer()`、`void adapter.dispose()` 都没有 catch，
+  后端连接已关闭 / 写入失败时会变成一次宿主退出。现全部加 `.catch(() => undefined)`。
+
+### 修复：握手自检没有总超时；设置页阻塞检测每次按键都重跑
+
+- 「测试连接」的握手路径绕过了 20 秒超时（ACP startTimeoutMs 默认 120 秒，客户端 30 秒就超时）；
+  现在握手与模型目录一样包在 20 秒 `withinProbeTimeout` 里。
+- 已启用后端阻塞横幅的 detect effect 依赖整个 settings，输入一个字符就 spawn 一轮版本探测；
+  改为 600ms 防抖。
+
+### 新增：后端产物投影为 DSH 原生交付卡片（deliverables/presented）
+
+- 之前只做了 markdown 链接，不是 DSH 的文件卡片。宿主 present 工具写的是会话事件
+  `deliverables/presented`（客户端 ui-deliverables 渲染 PresentedFileCard：侧栏预览 + 原生打开）。
+- 桥接在该轮最后一步之后写一条合成的 `present` 工具生命周期（声明 → tool/call → presented →
+  单条 append 的 tool/result），把本轮工具参数及正文里真实存在的绝对文件路径（轮内限 8 个、
+  同会话去重）交付为原生卡片；失败静默降级。
+- 经 `validateSessionLog` 与桌面壳审阅；adapter 级测试覆盖轮尾发卡与同会话去重。
+
 ### 新增：Codex 成为一等后端，三后端（OMP / OpenCode / Codex）统一管理
 
 - Codex 配置项：`enabled`（默认关闭）、`command`、`args`、`cwd`、`homeDir`、
@@ -154,6 +277,136 @@
   spawn/running 声明（任务作参数），idle/completed/failed 收尾；收尾后再 running
   视为恢复，重新声明。重复 running 不重复声明。
 - 涉及文件：`src/host/backend/tool-journal.ts`；扩展 `test/tool-journal.test.mjs`。
+
+### 修复：一键启用写入 npx 导致宿主无 shell spawn 崩溃循环
+
+- 现象：配置页一键启用 Codex 后，profile 配置写入 `command: npx`；DSH 以不带 shell 的
+  spawn 启动后端，Windows + Node 22 的 PATH 里只有 `npx.cmd` / shell 脚本 `npx`，
+  没有 `npx.exe` → `spawn npx ENOENT` 未捕获异常，宿主每 ~8 秒崩溃重启、页面无法打开。
+- 修复：`detect.ts` 新增 `suggestedCommand()`，一键启用的建议命令先经
+  `resolveWindowsCommand()` 展开成 `node.exe + npx-cli.js + 参数`（omp/opencode 同样处理），
+  保证无 shell spawn 可启动；ACP `connect` 的 spawn 加 try/catch，启动失败转成可读的
+  后端错误，绝不把同步异常逃给宿主。
+- 涉及文件：`src/host/detect.ts`、`src/host/backends/acp-provider.ts`；
+  扩展 `test/detect.test.mjs`。
+
+### 修复：连接自检只握手，不再创建/遗留测试会话
+
+- 「测试连接」改为 `probeConnection()`：只 initialize 握手（返回协议版本 / HTTP MCP /
+  认证方式摘要），不建会话、不发 prompt；未启用的后端也能自检（按当前配置直接构造
+  provider，不依赖路由注册）。
+- 模型目录探测用的临时会话在支持 `session/delete` 的后端（Codex）上探测完即删除，
+  不再污染用户的会话列表。
+- 涉及文件：`src/host/backends/acp-provider.ts`、`src/host/backend/types.ts`、
+  `src/index.ts`、`src/shared/control.ts`、`src/client/index.tsx`；
+  扩展 `test/acp-integration.test.mjs`。
+
+### 修复：reasoning:false 但声明了档位的模型整轮报 UNSUPPORTED_REASONING_EFFORT
+
+- 现象：会话选 `tianque-local-ai/qwen4-35b-a3b-abliterated-df2-256k` + xhigh 整轮失败
+  「does not support reasoning effort "xhigh"」。
+- 根因：OMP `get_available_models` 对 `reasoning:false` 的模型不带 thinking，桥接目录
+   consequently 发布 `reasoning: undefined`；DSH 核心见「模型不支持任何档位」而请求带
+  xhigh，直接抛 UNSUPPORTED_REASONING_EFFORT。但 models.yml 的 `thinking.levels`
+  才是 `set_thinking_level` 的合法集合（该模型声明了 low/minimal/high/xhigh/medium）。
+- 修复：RPC 映射同时认 `thinking.levels` 与 `thinking.efforts`，声明了档位即发布
+  reasoning（含 defaultLevel → defaultEffort）；OMP provider 再用 models.yml 补齐
+  RPC 缺失的 thinking，目录与后端实际接受集合一致。
+- 涉及文件：`src/host/backends/omp-rpc-client.ts`、`src/host/backends/omp-provider.ts`；
+  扩展 `test/omp-integration.test.mjs`（3 条用例）。
+
+### 修复：上下文占用再次显示 ~666K/262K（100%）的历史问题
+
+- 现象：上下文弹层总占用 ~666K/262K=100%，但分解（系统提示词/工具定义/对话消息）
+  合计仅 ~51K；底部累计 738K tok。
+- 根因：OMP `get_state.contextUsage.tokens` 实测是**累计处理量**（可远超窗口）。桥接
+  把它存为上下文占用后，聚合型 usage 超窗被校正时 `correctedUsage` 拿这个 666K 当
+  input 上报，DSH 计量遂显示 666K/262K；分解才是真实 prompt 估算。
+- 修复：OMP provider 先算尾段切片压力再报上下文占用，占用超窗时用切片压力校正
+  （percent 同步重算）；adapter 侧同样防御——超窗占用用本轮最近一段切片压力兜底，
+  没有切片就丢弃，不再把累计值喂给计量。
+- 涉及文件：`src/host/backends/omp-provider.ts`、`src/host/backend/adapter.ts`；
+  扩展 `test/omp-integration.test.mjs`（累计 666000 → 上报 50000 切片压力）。
+
+### 修复：反引号包裹的产物路径不再丢失文件卡片
+
+- 现象：后端回复把产物路径写在反引号里（`D:\…\genshin-summer-island.html`），界面只剩
+  灰色行内代码 chip，之前做的可点击文件卡片消失。
+- 根因：linkify 把全部行内代码列为保护区域；模型用反引号包路径时整段被跳过。
+- 修复：行内代码若内容整段是一条磁盘上真实存在的绝对路径，同样改写成
+  `[路径](</路径>)` 文件卡片链接（反斜杠统一正斜杠）；其余行内代码、围栏代码块、
+  已有链接与自动链接仍原样保留。
+- 涉及文件：`src/host/backend/linkify.ts`；扩展 `test/linkify.test.mjs`。
+
+### 复盘：问题为什么反复出现，以及发布门禁
+
+- 根因一：**测试桩编码了「我们以为的后端行为」**。OMP 累计 contextUsage、
+  reasoning:false 仍接受 levels、npx 无 shell 不可 spawn、v2 prompt 响应只带 messageId、
+  反引号路径——每一处都是真实契约与假设的偏差，桩按假设写所以全绿，用户一用就炸。
+- 根因二：**缺少跨层不变量**。目录 efforts 必须等于后端接受集合、上下文占用不得超过
+  窗口、建议命令必须可无 shell spawn、路径的各种写法都应产出卡片——此前按个案修补，
+  同一类问题换一条路径复发。
+- 根因三：**发布只跑单测+构建**，没有真实后端门禁，也没有运行时阻塞提示，问题留到部署后暴露。
+- 对策：`test/fixtures/real/` 真实载荷夹具 + `test/real-contracts.test.mjs` 契约不变量；
+  `scripts/release-gate.mjs`（`npm run gate`，`--live` 追加只读真实自检：OMP 目录、
+  OpenCode/Codex 仅握手，不建会话不发 prompt）；配置总览对已启用后端的已知阻塞项置顶横幅。
+- 涉及文件：`test/fixtures/real/*`、`test/real-contracts.test.mjs`、`scripts/release-gate.mjs`、
+  `package.json`、`src/client/index.tsx`。
+
+### 残留风险（部署前必读）
+
+- Codex 真实对话依赖本机到 OpenAI 的网络出口与 `config.toml` 上游配置；握手/模型目录/
+  权限沙箱/计划模式已验证，对话端到端未在本机闭环（环境侧）。
+- 后端→DSH 的图片回传、elicitation/terminal/fs 客户端能力未实现（未向后台声明，故后端不会请求）。
+- 卡片链接改写在 block-end 生效，旧消息不回填；会话导入覆盖 OMP/OpenCode 目录。
+- v2 流式终端/子代理投影依赖后端实际发送对应变体；v1 后端按协议门控丢弃。
+
+### 修复：流式工具结果把会话历史写坏（历史加载失败）
+
+- 现象：打开旧会话报 `SessionFormatError: tool/result … has no advertised tool lifecycle`，
+  整份历史拒绝加载。
+- 根因：v4 会话校验里**第一条 surfaceOp 'append' 的 tool/result 即关闭该 call 的生命周期**；
+  桥接旧版把流式部分结果与最终结果都按 append 写，第二条 append 被判孤儿 → 历史损坏。
+- 修复：`tool-journal` 首条结果 append、其后部分/最终结果一律 `replace` 覆盖上一条结果
+  表面节点；无主结果先补声明+tool/call 再写，绝不留孤儿；replace 失败宁可不写也不退化 append。
+- 存量修复：`scripts/repair-session-log.mjs` 把同 call 的后续 append 结果改写为 replace
+  （不改 seq、无需重排引用），自动备份；已对本机损坏会话执行（117 条转换、0 丢弃），
+  全量会话审计 0 损坏。
+- 涉及文件：`src/host/backend/tool-journal.ts`、`scripts/repair-session-log.mjs`；
+  扩展 `test/tool-journal.test.mjs`、新增 `test/repair-session-log.test.mjs`。
+
+### 修复：工具结果 replace 必须沿用消息身份（content-only 规则）
+
+- 现象：首轮存量修复后仍报 `invalid seed event …: tool/result surface replacement may
+  change only content`。
+- 根因：v4 校验要求 replace 的 tool/result 除 content 外逐字段等于被覆盖那条结果
+  （含 `message.id`）；桥接与首轮修复脚本都给新结果生了新 UUID → 校验拒绝。
+- 修复：journal 的 replace 沿用上一条结果的 message（仅换 content）；修复脚本二次 pass
+  把存量 replace 的非 content 字段规范化为被覆盖结果的值（幂等）。
+- 验证：修复后的会话通过 DSH 自带 `validateSessionLog`（dsh-session-store）全量校验。
+- 涉及文件：`src/host/backend/tool-journal.ts`、`scripts/repair-session-log.mjs`；
+  扩展 `test/tool-journal.test.mjs`、`test/repair-session-log.test.mjs`。
+
+### 新增：会话日志安全审计纳入发布门禁
+
+- 会话历史损坏属致命缺陷（用户会话直接打不开），故把「桥接写入类损坏」检查进发布门禁：
+  `npm run gate -- --sessions` 扫描全部已存会话日志，命中孤儿结果 / 同 call 重复 append /
+  replace 身份不一致即红；`scripts/audit-session-logs.mjs [--repair]` 可独立检查或批量修复。
+- 本机全量 98 份会话审计：桥接类损坏 0（损坏那份已修复并通过 DSH 自带 validateSessionLog）。
+- 涉及文件：`scripts/audit-session-logs.mjs`、`scripts/release-gate.mjs`、`README.zh.md`。
+
+### 修复：异步 spawn ENOENT 仍会带崩宿主（换环境复现的致命坑）
+
+- 现象：另一环境（DSH 0.3.0-rc.4 / node 24）启用 Codex 后仍 `fatal uncaught exception:
+  spawn npx ENOENT` 崩溃循环。栈为 `ChildProcess._handle.onexit → onErrorNT`：
+  Windows 无 shell spawn 的 ENOENT 走**异步 error 事件**，上一版只 try/catch 了同步 throw，没挂 handler。
+- 修复：ACP connect 给子进程挂 `once('error')`，转成可读后端失败并与 initialize 竞速；
+  spawn 失败不做 v2→v1 回退（不是协议问题）。OMP/detect 原本已有 error handler，复核确认。
+- 兜底：PATH 找不到 npx/npm 时，`resolveWindowsCommand` 回退到 node.exe + 自带
+  `npm/bin/npx-cli.js`（execPath 旁 / APPDATA/npm / ProgramFiles/nodejs 三处候选），
+  无 shell 也能启动；找不到才报可读错误。
+- 涉及文件：`src/host/backends/acp-provider.ts`、`src/host/windows-command.ts`；
+  扩展 `test/acp-integration.test.mjs`（异步 ENOENT 不崩）、`test/windows-command.test.mjs`（兜底）。
 
 ## 0.1.0 — 2026-12-23
 
