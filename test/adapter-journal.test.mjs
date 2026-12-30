@@ -120,3 +120,49 @@ test('a completed tool call is not double-closed at stream end', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('files written by the backend become native deliverables cards at turn end', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-adapter-journal-'))
+  const file = join(dir, 'island.html')
+  await writeFile(file, '<html></html>')
+  const session = makeSession(dir)
+  const provider = makeProvider([
+    { type: 'text-delta', text: `已生成场景文件： ${file}` },
+    { type: 'complete', stopReason: 'completed' },
+  ])
+  const harness = makeHarness(join(dir, 'sessions.json'), provider, session)
+  try {
+    await harness.run([userMessage('make an island')])
+    const presented = session.appended.filter(entry => entry.type === 'deliverables/presented')
+    assert.equal(presented.length, 1, 'turn tail must declare produced files as deliverables')
+    assert.deepEqual(presented[0].data.files.map(entry => entry.path), [file.replace(/\\/g, '/')])
+    assert.equal(presented[0].data.turn, 1)
+    assert.ok(session.appended.some(entry => entry.type === 'tool/call' && entry.data.name === 'present'))
+    assert.ok(session.appended.some(entry => entry.type === 'tool/result'))
+  } finally {
+    await harness.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the same file is presented only once per session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-adapter-journal-'))
+  const file = join(dir, 'island.html')
+  await writeFile(file, '<html></html>')
+  const session = makeSession(dir)
+  const provider = makeProvider([
+    { type: 'text-delta', text: `文件： ${file}` },
+    { type: 'complete', stopReason: 'completed' },
+  ])
+  const harness = makeHarness(join(dir, 'sessions.json'), provider, session)
+  try {
+    await harness.run([userMessage('one')])
+    session.log.push({ type: 'turn/start', data: { turn: 2 }, seq: session.log.length })
+    session.log.push({ type: 'step/start', data: { turn: 2, step: 1 }, seq: session.log.length })
+    await harness.run([userMessage('two')])
+    assert.equal(session.appended.filter(entry => entry.type === 'deliverables/presented').length, 1)
+  } finally {
+    await harness.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

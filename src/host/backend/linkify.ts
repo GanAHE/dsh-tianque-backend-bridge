@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 
 /**
  * 把后端回复正文里的绝对文件路径改写成 DSH 原生可点击的 markdown 链接。
@@ -11,7 +11,9 @@ import { existsSync } from 'node:fs'
  *
  * 保守策略（避免误伤）：
  * - 只对磁盘上真实存在的路径加链接（existsSync 兜底，挡掉 URL 片段、日期、比例等假阳性）。
- * - 围栏代码块、行内代码、已有 markdown 链接、<...> 自动链接原样保留。
+ * - 围栏代码块、已有 markdown 链接、<...> 自动链接原样保留。
+ * - 行内代码若内容整段就是一条真实存在的绝对路径（模型常用反引号包路径），
+ *   同样改写成可点击链接；其余行内代码原样保留。
  * - 路径结尾的标点保留在链接之外。
  */
 
@@ -25,6 +27,7 @@ const ANY_PATH = /(?:(?<![A-Za-z0-9/])[A-Za-z]:[\\/][A-Za-z0-9._~\\/-]+|(?<![A-Z
 
 const FENCED_CODE = /```[^\n]*\n[\s\S]*?```|```[^\n]*```/g
 const INLINE_CODE = /`[^`\n]+`/g
+const WHOLE_PATH_CODE = /^`([A-Za-z]:[\\/][^`\n]+|\/[^`\n]+)`$/
 const MARKDOWN_LINK = /!?\[[^\]]*\]\([^)]*\)/g
 const ANGLE_LINK = /<[^<>\s]+>/g
 
@@ -32,10 +35,17 @@ const ANGLE_LINK = /<[^<>\s]+>/g
  * 把 text 里的绝对文件路径替换为 `[路径](</路径>)`。非路径文本原样返回。
  */
 export function linkifyFilePaths(text: string): string {
-  const protectedRanges: Array<{ start: number; end: number }> = []
+  const protectedRanges: Array<{ start: number; end: number; codePath?: string }> = []
   for (const pattern of [FENCED_CODE, INLINE_CODE, MARKDOWN_LINK, ANGLE_LINK]) {
     for (const match of text.matchAll(pattern)) {
-      if (match.index !== undefined) protectedRanges.push({ start: match.index, end: match.index + match[0].length })
+      if (match.index === undefined) continue
+      const whole = pattern === INLINE_CODE ? WHOLE_PATH_CODE.exec(match[0]) : null
+      const inner = whole?.[1]
+      protectedRanges.push({
+        start: match.index,
+        end: match.index + match[0].length,
+        ...(inner !== undefined && existsSync(inner) ? { codePath: inner } : {}),
+      })
     }
   }
   protectedRanges.sort((a, b) => a.start - b.start)
@@ -45,7 +55,7 @@ export function linkifyFilePaths(text: string): string {
   for (const range of protectedRanges) {
     if (range.start < cursor) continue // 嵌套/重叠区域：保留先出现的外层区域
     out += linkifyPlainText(text.slice(cursor, range.start))
-    out += text.slice(range.start, range.end)
+    out += range.codePath !== undefined ? toLink(range.codePath) : text.slice(range.start, range.end)
     cursor = range.end
   }
   return out + linkifyPlainText(text.slice(cursor))
@@ -55,11 +65,20 @@ function linkifyPlainText(text: string): string {
   return text.replace(ANY_PATH, raw => toLink(raw))
 }
 
+/** 只认磁盘上真实存在的普通文件：目录根（如 `/`、`//`、`C:\\`）不能被当成文件链接或卡片。 */
+export function isExistingFile(path: string): boolean {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
 function toLink(raw: string): string {
   // 句尾标点（如 "见 D:/x/y.html。"）不算路径的一部分，留在链接之外。
   const trailing = /[.,;:!?]+$/.exec(raw)?.[0] ?? ''
   const trimmed = trailing === '' ? raw : raw.slice(0, raw.length - trailing.length)
-  if (trimmed === '' || !existsSync(trimmed)) return raw
+  if (trimmed === '' || !isExistingFile(trimmed)) return raw
   // 反斜杠统一成正斜杠：DSH 的链接目标与文件卡片对正斜杠路径兼容性最好。
   const target = trimmed.replace(/\\/g, '/')
   return `[${target}](<${target}>)${trailing}`

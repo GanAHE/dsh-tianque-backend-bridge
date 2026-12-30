@@ -23,6 +23,7 @@ import { BackendStreamTranslator } from './event-translator.js'
 import { recordEvent } from '../diagnostics.js'
 import { PermissionBridge } from './permission-bridge.js'
 import { BackendToolJournal } from './tool-journal.js'
+import { collectFilePaths, pathsFromArguments, presentFiles, type PresentedFile } from './deliverables.js'
 import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
@@ -231,6 +232,8 @@ export class BackendAdapter extends LlmAdapter {
   private readonly usageRejected = new Set<string>()
   /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
   private readonly contextUsed = new Map<string, number>()
+  /** 已交付卡片的路径：同会话不重复发卡。 */
+  private readonly presentedPaths = new Map<string, Set<string>>()
   /** 进行中的后端 prompt 的插话入口（sessionId → steer）。 */
   private readonly activeSteers = new Map<string, ActiveSteer>()
   private readonly permissions: PermissionBridge
@@ -651,6 +654,9 @@ export class BackendAdapter extends LlmAdapter {
       await this.store.update(sessionId, { planMode: plan })
     }
     const translator = new BackendStreamTranslator()
+    // 本轮产物候选：工具参数里的路径 + 正文里的真实路径，轮尾统一发原生交付卡片。
+    const produced = new Map<string, string | undefined>()
+    let textBuffer = ''
     // 后端支持运行中插话时，登记活跃入口供 inbox steer 事件转发。
     const steerHandler: ActiveSteer | undefined = typeof provider.steer === 'function'
       ? { steer: (text, images) => provider.steer!(text, images) }
@@ -669,6 +675,10 @@ export class BackendAdapter extends LlmAdapter {
         }
         // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
         this.toolJournal.record(sessionId, event, { provider: options.provider, model })
+        if (event.type === 'tool-call') {
+          for (const path of pathsFromArguments(event.arguments)) produced.set(path, `${event.name} 产物`)
+        }
+        if (event.type === 'text-delta' && textBuffer.length < 200_000) textBuffer += event.text
         for (const chunk of translator.push(event)) {
           if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
             // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
@@ -693,6 +703,44 @@ export class BackendAdapter extends LlmAdapter {
     }
     debug('stream finalize')
     for (const chunk of translator.finalize()) yield chunk
+    this.presentTurnFiles(sessionId, produced, textBuffer, { provider: options.provider, model })
+  }
+
+  /** 轮尾把后端产物声明成 DSH 原生交付卡片（deliverables/presented），失败静默降级。 */
+  private presentTurnFiles(
+    sessionId: string,
+    produced: Map<string, string | undefined>,
+    textBuffer: string,
+    context: { provider: string; model: string },
+  ): void {
+    try {
+      const sessions = this.ctx.get('sessions') as { get?(id: string): { append(type: string, data: unknown, opts?: unknown): unknown; log?: readonly { type?: string; data?: Record<string, unknown> }[] } | undefined } | undefined
+      const session = sessions?.get?.(sessionId)
+      if (session === undefined) return
+      let turn: number | undefined
+      let step: number | undefined
+      const log = session.log ?? []
+      for (let index = log.length - 1; index >= 0 && (turn === undefined || step === undefined); index--) {
+        const event = log[index]
+        if (event?.type === 'step/start' && step === undefined && typeof event.data?.step === 'number') step = event.data.step
+        if (event?.type === 'turn/start' && turn === undefined && typeof event.data?.turn === 'number') turn = event.data.turn
+      }
+      if (turn === undefined || step === undefined) return
+      const seen = this.presentedPaths.get(sessionId) ?? new Set<string>()
+      const files: PresentedFile[] = []
+      for (const path of [...produced.keys(), ...collectFilePaths(textBuffer)]) {
+        if (seen.has(path) || files.length >= 8) continue
+        seen.add(path)
+        files.push({ path, ...(produced.get(path) === undefined ? {} : { description: produced.get(path) }) })
+      }
+      if (files.length === 0) return
+      if (presentFiles(session, { turn, step }, files, context)) {
+        this.presentedPaths.set(sessionId, seen)
+        recordEvent('adapter', `presented ${files.length} deliverable files for ${sessionId}`)
+      }
+    } catch {
+      // 纯展示，失败就算了。
+    }
   }
 
   private planModeOf(agent: Agent): boolean {

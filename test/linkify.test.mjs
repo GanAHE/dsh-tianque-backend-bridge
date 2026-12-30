@@ -38,7 +38,7 @@ test('missing paths, url tails, dates and ratios stay untouched', () => {
   assert.equal(linkifyFilePaths(text), text)
 })
 
-test('code, existing links and angle autolinks are preserved', () => {
+test('fenced code, existing links and angle autolinks are preserved; whole-path inline code becomes a card link', () => {
   withFile('a.txt', (path) => {
     const text = [
       `inline \`${path}\` stays`,
@@ -50,7 +50,7 @@ test('code, existing links and angle autolinks are preserved', () => {
       `bare ${path}`,
     ].join('\n')
     const result = linkifyFilePaths(text)
-    assert.ok(result.includes(`inline \`${path}\` stays`), 'inline code preserved')
+    assert.ok(result.includes(`inline [${path}](<${path}>) stays`), 'whole-path inline code becomes link')
     assert.ok(result.includes(`\`\`\`\n${path}\n\`\`\``), 'fenced code preserved')
     assert.ok(result.includes(`already [报告](<${path}>)`), 'existing markdown link preserved')
     assert.ok(result.includes(`auto <${path}>`), 'angle autolink preserved')
@@ -77,5 +77,34 @@ test('translator rewrites text block-end but leaves reasoning untouched', () => 
     const textEnd = chunks.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'text')
     assert.equal(reasoningEnd.block.text, `考虑 ${path}`)
     assert.equal(textEnd.block.text, `结果 [${path}](<${path}>)`)
+  })
+})
+test('backticked whole-path inline code becomes a clickable link', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-linkify-code-'))
+  const file = join(dir, 'genshin-summer-island.html')
+  await writeFile(file, '<html></html>')
+  try {
+    const out = linkifyFilePaths(`场景文件： \`${file}\` （44KB）`)
+    const normalized = file.replace(/\\/g, '/')
+    assert.ok(out.includes(`[${normalized}](<${normalized}>)`), out)
+    // 非路径行内代码与不存在的路径保持原样
+    assert.equal(linkifyFilePaths('use `npm run check` now'), 'use `npm run check` now')
+    assert.equal(linkifyFilePaths(`\`${join(dir, 'missing.html')}\``), `\`${join(dir, 'missing.html')}\``)
+    // 围栏代码块里的路径不改写
+    const fenced = '```\n' + file + '\n```'
+    assert.equal(linkifyFilePaths(fenced), fenced)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('directory roots are not linkified as files', () => {
+  assert.equal(linkifyFilePaths('片段 // 与 /\\ 不是文件'), '片段 // 与 /\\ 不是文件')
+  assert.equal(linkifyFilePaths('根目录 C:/ 也不是文件'), '根目录 C:/ 也不是文件')
+  withFile('real.txt', (path) => {
+    assert.ok(linkifyFilePaths(`文件 ${path}`).includes(`[${path}](<${path}>)`))
   })
 })
