@@ -1,0 +1,52 @@
+{
+ "id": "tianque-local-ai",
+ "baseUrl": "http://127.0.0.1:26900/v1",
+ "api": "openai-completions",
+ "auth": "none",
+ "hasApiKey": true,
+ "models": [
+  {
+   "id": "qwen4-35b-a3b-abliterated-ud-iq4-xs-df2-256k",
+   "name": "qwen4-35b-a3b-abliterated-ud-iq4-xs-df2-256k",
+   "contextWindow": 262144,
+   "reasoning": false,
+   "thinking": {
+    "mode": "effort",
+    "levels": [
+     "minimal",
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultLevel": "xhigh"
+   }
+  },
+  {
+   "id": "qwen4-35b-a3b-abliterated-df2-256k",
+   "name": "qwen4-35b-a3b-abliterated-df2-256k",
+   "contextWindow": 262144,
+   "reasoning": false,
+   "thinking": {
+    "mode": "effort",
+    "levels": [
+     "low",
+     "minimal",
+     "high",
+     "xhigh",
+     "medium"
+    ],
+    "defaultLevel": "xhigh"
+   }
+  },
+  {
+   "id": "qwen4-35b-a3b-ud-iq4-xs-df2-256k",
+   "contextWindow": 262144,
+   "maxTokens": 53248,
+   "input": [
+    "text",
+    "image"
+   ]
+  }
+ ]
+}

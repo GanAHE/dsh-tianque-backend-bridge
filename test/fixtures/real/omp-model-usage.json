@@ -1,0 +1,38 @@
+[
+ {
+  "purpose": "memory",
+  "provider": "laptop",
+  "model": "glm-5.3-flash",
+  "usage": {
+   "input": 3139,
+   "output": 34,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "totalTokens": 3173
+  }
+ },
+ {
+  "purpose": "compaction:handoff",
+  "provider": "tianque-local-ai",
+  "model": "qwen4-35b-a3b-abliterated-df2-256k",
+  "usage": {
+   "input": 13221,
+   "output": 1945,
+   "cacheRead": 163840,
+   "cacheWrite": 0,
+   "totalTokens": 179006
+  }
+ },
+ {
+  "purpose": "compaction:handoff",
+  "provider": "tianque-local-ai",
+  "model": "qwen4-35b-a3b-abliterated-df2-256k",
+  "usage": {
+   "input": 176749,
+   "output": 8469,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "totalTokens": 185218
+  }
+ }
+]

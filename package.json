@@ -51,6 +51,7 @@
     "test": "node --experimental-test-isolation=none --test \"test/*.test.mjs\"",
     "verify": "node scripts/verify-artifacts.mjs",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --external:@deepseek-ai/* --external:@agentclientprotocol/sdk --external:yaml --external:react --external:react-dom --outfile=lib/index.js && esbuild src/client/index.tsx --bundle --platform=browser --format=cjs --target=chrome120 --external:@deepseek-ai/* --external:react --external:react-dom --external:react/jsx-runtime --outfile=.build/client.cjs && node scripts/build-client.mjs && node --experimental-test-isolation=none --test \"test/*.test.mjs\" && node scripts/verify-artifacts.mjs",
+    "gate": "node scripts/release-gate.mjs",
     "prepack": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --external:@deepseek-ai/* --external:@agentclientprotocol/sdk --external:yaml --external:react --external:react-dom --outfile=lib/index.js && esbuild src/client/index.tsx --bundle --platform=browser --format=cjs --target=chrome120 --external:@deepseek-ai/* --external:react --external:react-dom --external:react/jsx-runtime --outfile=.build/client.cjs && node scripts/build-client.mjs && node --experimental-test-isolation=none --test \"test/*.test.mjs\" && node scripts/verify-artifacts.mjs"
   },
   "engines": {

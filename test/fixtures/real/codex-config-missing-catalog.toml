@@ -1,0 +1,12 @@
+notify = [ "codex-computer-use.exe", "turn-ended" ]
+model = "deepseek-flash"
+model_reasoning_effort = "low"
+model_provider = "custom"
+model_catalog_json = "model-catalogs/ccs-mycodex-1782617768499.json"
+model_context_window = 1000000
+
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+requires_openai_auth = true

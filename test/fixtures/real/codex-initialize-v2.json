@@ -1,0 +1,11 @@
+{
+  "protocolVersion": 2,
+  "agentCapabilities": {
+    "auth": { "logout": {}, "status": {} },
+    "loadSession": true,
+    "promptCapabilities": { "embeddedContext": true, "image": true },
+    "sessionCapabilities": { "resume": {}, "list": {}, "close": {}, "delete": {}, "fork": {}, "options": {}, "title": {} },
+    "mcpCapabilities": { "acp": true, "http": true, "sse": false }
+  },
+  "authMethods": [ { "id": "api-key" }, { "id": "chat-gpt" } ]
+}
