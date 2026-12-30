@@ -168,6 +168,11 @@ export class OmpRpcClient extends EventEmitter {
     this.exitPromise = new Promise<void>((resolve) => {
       this.proc.once('exit', () => resolve())
     })
+    this.proc.stdin?.on('error', error => {
+      this.activePrompt?.({ code: 'OMP_STDIN', message: error.message })
+      for (const request of this.pending.values()) request.reject(error)
+      this.pending.clear()
+    })
     this.proc.stdout?.setEncoding('utf8')
     this.proc.stdout?.on('data', chunk => this.onData(chunk))
     this.proc.stderr?.setEncoding('utf8')
@@ -179,6 +184,7 @@ export class OmpRpcClient extends EventEmitter {
     })
     this.proc.once('error', error => {
       this.closed = true
+      this.activePrompt?.({ code: 'OMP_EXIT', message: error.message })
       this.rejectReady(error)
       for (const request of this.pending.values()) request.reject(error)
       this.pending.clear()
@@ -186,6 +192,7 @@ export class OmpRpcClient extends EventEmitter {
     this.proc.once('exit', code => {
       this.closed = true
       const error = new Error(`omp exited with code ${String(code)}`)
+      this.activePrompt?.({ code: 'OMP_EXIT', message: error.message })
       this.rejectReady(error)
       for (const request of this.pending.values()) request.reject(error)
       this.pending.clear()
@@ -352,7 +359,15 @@ export class OmpRpcClient extends EventEmitter {
     const id = typeof fields.id === 'string' ? fields.id : `cmd-${++this.nextId}`
     const { id: _id, ...payload } = fields
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const timeout = type === 'prompt' ? undefined : setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error('OMP RPC 超时：' + type))
+      }, this.options.startTimeoutMs ?? 30_000)
+      timeout?.unref()
+      this.pending.set(id, {
+        resolve: value => { clearTimeout(timeout); resolve(value) },
+        reject: error => { clearTimeout(timeout); reject(error) },
+      })
       this.sendRaw({ id, type, ...payload })
     })
   }

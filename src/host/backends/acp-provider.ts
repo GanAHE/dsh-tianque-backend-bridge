@@ -500,7 +500,7 @@ export class AcpBackendProvider implements BackendProvider {
     const connection = await this.connect(cwd)
     let sessionId: string | undefined
     try {
-      const response = await connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] })
+      const response = await withTimeout(connection.agent.request(methods.agent.session.new, { cwd, mcpServers: [] }), this.options.startTimeoutMs ?? 60_000)
       sessionId = response.sessionId as string
       this.configOptions = response.configOptions
       const modelOption = configOption(response.configOptions, this.configIds.model)
@@ -522,10 +522,10 @@ export class AcpBackendProvider implements BackendProvider {
       return models
     } finally {
       if (sessionId !== undefined) {
-        await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined)
+        await withTimeout(connection.agent.request(methods.agent.session.close, { sessionId }), 3000).catch(() => undefined)
         // 模型探测用的临时会话不能留在用户的会话列表里：支持 delete 就删掉。
         if (this.capabilities.canDeleteSession) {
-          await connection.agent.request(methods.agent.session.delete, { sessionId }).catch(() => undefined)
+          await withTimeout(connection.agent.request(methods.agent.session.delete, { sessionId }), 3000).catch(() => undefined)
         }
       }
       await this.closeConnection()
@@ -577,11 +577,11 @@ export class AcpBackendProvider implements BackendProvider {
     await this.dispose()
     const connection = await this.connect(options.cwd)
     this.connection = connection
-    const response = await connection.agent.request(methods.agent.session.new, {
+    const response = await withTimeout(connection.agent.request(methods.agent.session.new, {
       cwd: options.cwd,
       mcpServers: this.mcpInjection(options),
       additionalDirectories: options.additionalDirectories,
-    })
+    }), this.options.startTimeoutMs ?? 60_000)
     debug(`new session ${response.sessionId}`)
     this.lastUsage = undefined
     this.configOptions = response.configOptions
@@ -608,14 +608,14 @@ export class AcpBackendProvider implements BackendProvider {
     params: { sessionId: string; cwd: string; mcpServers: McpServer[] },
   ): Promise<{ configOptions?: readonly SessionConfigOption[] | null }> {
     try {
-      return await connection.agent.request(methods.agent.session.resume, params)
+      return await withTimeout(connection.agent.request(methods.agent.session.resume, params), this.options.startTimeoutMs ?? 60_000)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (!/in use by another/i.test(message)) throw error
       recordEvent('acp', `resume locked id=${this.id}; retrying once`)
       await new Promise(resolve => setTimeout(resolve, 1_500))
       try {
-        return await connection.agent.request(methods.agent.session.resume, params)
+        return await withTimeout(connection.agent.request(methods.agent.session.resume, params), this.options.startTimeoutMs ?? 60_000)
       } catch (retryError) {
         const retryMessage = retryError instanceof Error ? retryError.message : String(retryError)
         if (/in use by another/i.test(retryMessage)) {
@@ -646,7 +646,7 @@ export class AcpBackendProvider implements BackendProvider {
       const unsupported = /method not found|unknown method|unsupported|not implemented|-32601/i.test(message)
       if (!unsupported || !this.capabilities.loadSession) throw error
       recordEvent('acp', `resume unsupported id=${this.id}; falling back to session/load`)
-      response = await connection.agent.request(methods.agent.session.load, params)
+      response = await withTimeout(connection.agent.request(methods.agent.session.load, params), this.options.startTimeoutMs ?? 60_000)
     }
     this.configOptions = response.configOptions
     this.lastUsage = undefined
@@ -684,7 +684,9 @@ export class AcpBackendProvider implements BackendProvider {
   }
 
   async *prompt(input: BackendPrompt): AsyncIterable<BackendEvent> {
-    if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
+    if (this.connection === undefined || this.session === undefined) throw new Error(this.id + ' session is not open')
+    if (this.queue) throw new Error('ACP 会话已有请求正在运行')
+    input.signal.throwIfAborted()
     let rearm = (): void => undefined
     let disarm = (): void => undefined
     const queue = new AsyncQueue<BackendEvent>(() => rearm())
@@ -740,6 +742,7 @@ export class AcpBackendProvider implements BackendProvider {
    * UNSUPPORTED_OPTION。辅助请求不会写入主绑定，也不会安装宿主工具。
    */
   async *promptOnce(input: BackendPrompt & { model: string; thinking?: string; cwd: string }): AsyncIterable<BackendEvent> {
+    input.signal.throwIfAborted()
     const connection = await this.connect(input.cwd)
     let rearm = (): void => undefined
     let disarm = (): void => undefined
@@ -749,10 +752,10 @@ export class AcpBackendProvider implements BackendProvider {
     disarm = watch.disarm
     let sessionId: string | undefined
     try {
-      const response = await connection.agent.request(methods.agent.session.new, {
+      const response = await withTimeout(connection.agent.request(methods.agent.session.new, {
         cwd: input.cwd,
         mcpServers: [],
-      })
+      }), this.options.startTimeoutMs ?? 60_000)
       sessionId = response.sessionId as string
       this.connection = connection
       this.configOptions = response.configOptions
