@@ -233,6 +233,7 @@ export class BackendAdapter extends LlmAdapter {
   private readonly usageRejected = new Set<string>()
   /** 已交付卡片的路径：同会话不重复发卡。 */
   private readonly presentedPaths = new Map<string, Set<string>>()
+  private readonly running = new Set<string>()
   /** 进行中的后端 prompt 的插话入口（sessionId → steer）。 */
   private readonly activeSteers = new Map<string, ActiveSteer>()
   private readonly permissions: PermissionBridge
@@ -394,6 +395,9 @@ export class BackendAdapter extends LlmAdapter {
 
   /** 回收并清掉某个会话缓存的后端 provider（绑定重置、切换后端时用）。 */
   private async dropProvider(sessionId: string): Promise<void> {
+    this.sentInstructions.delete(sessionId)
+    this.sentSkillContext.delete(sessionId)
+    this.hostToolSignatures.delete(sessionId)
     const provider = this.providers.get(sessionId)
     if (provider === undefined) return
     this.providers.delete(sessionId)
@@ -568,6 +572,19 @@ export class BackendAdapter extends LlmAdapter {
     const resolved = this.resolveSession(String(options.sessionId))
     if (resolved === undefined) throw new Error(`agent is not live: ${String(options.sessionId)}`)
     const { agent, sessionId } = resolved
+    if (this.running.has(sessionId)) throw new Error('同一后端会话已有请求正在运行')
+    this.running.add(sessionId)
+    try {
+      yield* this.streamSession(options, requested, agent, sessionId)
+    } catch (error) {
+      await this.dropProvider(sessionId).catch(() => undefined)
+      throw error
+    } finally {
+      this.running.delete(sessionId)
+    }
+  }
+
+  private async *streamSession(options: GenerateOptions, requested: BackendId, agent: Agent, sessionId: string): AsyncIterable<StreamChunk> {
     const decision = decideBackend(this.store, sessionId, requested, hasCommittedTurn(agent))
     if (decision.reset) {
       await this.store.remove(sessionId)
@@ -626,7 +643,6 @@ export class BackendAdapter extends LlmAdapter {
     const instructionBlock = instructionKey !== '' && this.sentInstructions.get(sessionId) !== instructionKey
       ? instructionKey
       : undefined
-    this.sentInstructions.set(sessionId, instructionKey)
     const notice = this.legacyNotice.get(sessionId)
     if (notice !== undefined) this.legacyNotice.delete(sessionId)
     const planNotice = this.planModeOf(agent)
@@ -640,9 +656,6 @@ export class BackendAdapter extends LlmAdapter {
       ...skillInvocations,
       prompt.text,
     ].filter(part => part !== '').join('\n\n')
-    if (skillContext !== undefined && this.sentSkillContext.get(sessionId) !== skillContext) {
-      this.sentSkillContext.set(sessionId, skillContext)
-    }
     debug(`stream prompt text=${promptText.length} images=${prompt.images.length} preview=${JSON.stringify(promptText.slice(0, 80))}`)
     if (promptText === '' && prompt.images.length === 0) throw new Error('backend bridge received an empty user prompt')
     const signal = options.signal ?? new AbortController().signal
@@ -666,6 +679,8 @@ export class BackendAdapter extends LlmAdapter {
     const translator = new BackendStreamTranslator()
     let contextUsed: number | undefined
     let windowSize = modelContextWindow
+    let completed = false
+    let failed = false
     // 本轮产物候选：工具参数里的路径 + 正文里的真实路径，轮尾统一发原生交付卡片。
     const produced = new Map<string, string | undefined>()
     let textBuffer = ''
@@ -687,6 +702,10 @@ export class BackendAdapter extends LlmAdapter {
           if (used > 0 && used <= size && used <= (windowSize ?? size)) contextUsed = used
           continue
         }
+        if (event.type === 'error') failed = true
+        if (event.type === 'complete') {
+          completed = !failed && !signal.aborted && !event.failure && !['error', 'failed', 'cancelled', 'aborted'].includes(event.stopReason)
+        }
         // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
         this.toolJournal.record(sessionId, event, { provider: options.provider, model })
         if (event.type === 'tool-call') {
@@ -702,6 +721,13 @@ export class BackendAdapter extends LlmAdapter {
       // 后端中断/崩溃/取消时仍有已声明的 tool-call 没收尾：DSH 马上要写 step/end，
       // 未闭合的调用会让 step/end 被校验拒绝、整份会话历史无法再加载。先补 error 结果。
       this.toolJournal.settlePending(sessionId)
+      if (completed) {
+        this.sentInstructions.set(sessionId, instructionKey)
+        if (skillContext !== undefined) this.sentSkillContext.set(sessionId, skillContext)
+      } else if (this.providers.get(sessionId) === provider) {
+        // 取消后迟到的同会话通知不能进入下一轮。
+        await this.dropProvider(sessionId).catch(() => undefined)
+      }
     }
     debug('stream finalize')
     for (const chunk of translator.finalize()) {

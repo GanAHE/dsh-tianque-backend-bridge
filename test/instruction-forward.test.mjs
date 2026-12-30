@@ -104,7 +104,8 @@ async function runStream (messages, storePath, fakeProvider) {
 
 /** 同一适配器实例连续跑多轮（去重状态挂在适配器上，与真实运行一致）。 */
 function makeHarness (storePath, fakeProvider) {
-  const agent = { id: 'session-1', session: { id: 'session-1', header: { cwd: join(tmpdir(), 'dsh-bridge-test-cwd') }, deriveMessages: () => [] } }
+  let history = []
+  const agent = { id: 'session-1', session: { id: 'session-1', header: { cwd: join(tmpdir(), 'dsh-bridge-test-cwd') }, deriveMessages: () => history } }
   const ctx = {
     on () { return () => {} },
     get (name) { return name === 'agents' ? { get: id => (id === 'session-1' ? agent : undefined), list: () => [agent] } : undefined },
@@ -116,6 +117,7 @@ function makeHarness (storePath, fakeProvider) {
   const store = new BackendSessionStore(storePath)
   const adapter = new BackendAdapter(ctx, registry, store, {})
   return async (messages) => {
+    history = messages
     for await (const _chunk of adapter.stream({
       provider: 'tianque-omp',
       model: 'laptop/qwen',

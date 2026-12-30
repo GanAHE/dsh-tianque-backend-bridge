@@ -27,9 +27,10 @@ export class BackendStreamTranslator {
       if (usage !== undefined) this.usage = usage
       return []
     }
+    if (event.type === 'error') this.failure = { code: event.code ?? 'BACKEND_ERROR', message: event.message }
     if (event.type === 'complete') {
       this.stopReason = event.stopReason
-      this.failure = event.failure
+      this.failure = event.failure ?? this.failure
       return []
     }
     return []
