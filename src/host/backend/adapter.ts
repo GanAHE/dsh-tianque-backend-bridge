@@ -542,6 +542,10 @@ export class BackendAdapter extends LlmAdapter {
         cwd,
         ...(options.reasoningEffort === undefined ? {} : { thinking: String(options.reasoningEffort) }),
       })) {
+        if (event.type === 'permission') {
+          await provider.handlePermission(event.request)
+          continue
+        }
         for (const chunk of translator.push(event)) yield chunk
       }
       for (const chunk of translator.finalize()) yield chunk
@@ -551,6 +555,7 @@ export class BackendAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    options.signal?.throwIfAborted()
     const requested = backendOfProvider(options.provider)
     if (requested === undefined) throw new Error(`unknown backend route: ${options.provider}`)
     if (options.purpose !== undefined) {
@@ -640,17 +645,23 @@ export class BackendAdapter extends LlmAdapter {
     debug(`stream prompt text=${promptText.length} images=${prompt.images.length} preview=${JSON.stringify(promptText.slice(0, 80))}`)
     if (promptText === '' && prompt.images.length === 0) throw new Error('backend bridge received an empty user prompt')
     const signal = options.signal ?? new AbortController().signal
+    signal.throwIfAborted()
+    const configurable = provider as PermissionConfigurableProvider
+    configurable.setPermissionResolver?.(request => this.permissions.resolve(agent, request, signal))
     await provider.setModel(model)
-    if (this.store.get(sessionId)?.model !== model) {
-      // 把修好的选择器写回绑定：下一次切换/续跑不再拿着改名前的旧名字去寻址。
-      await this.store.update(sessionId, { model })
-    }
     if (thinking !== undefined) await provider.setThinking(thinking)
     const plan = planNotice !== undefined
     await provider.setPlanMode(plan)
-    if (this.store.get(sessionId)?.planMode !== plan) {
-      await this.store.update(sessionId, { planMode: plan })
+    await this.syncSandbox(provider, agent)
+    const actualThinking = provider.getThinking ? provider.getThinking() : thinking
+    const current = this.store.get(sessionId)
+    if (plan && backend === 'omp' && !current?.planMode) {
+      agent.inject?.(bridgeNotice('OMP RPC 的规划模式使用提示词约束并拒绝工具审批，无法阻止后端免审批的操作。'))
     }
+    if (current?.model !== model || current.planMode !== plan || current.thinking !== actualThinking) {
+      await this.store.update(sessionId, { model, planMode: plan, thinking: actualThinking })
+    }
+    signal.throwIfAborted()
     const translator = new BackendStreamTranslator()
     let contextUsed: number | undefined
     let windowSize = modelContextWindow
@@ -787,7 +798,6 @@ export class BackendAdapter extends LlmAdapter {
       // 后面 store.update 会抛「no backend session binding」把整轮打断。
       const cached = this.store.get(dshSessionId)
       if (existing.id === backend && cached !== undefined && cached.backend === backend) {
-        await this.syncSandbox(existing, agent)
         return existing
       }
       // 未提交会话换后端（失败轮次重试）：回收旧 provider 重新建会话，不锁死（P2-14）。
@@ -798,9 +808,6 @@ export class BackendAdapter extends LlmAdapter {
     const record = this.store.get(dshSessionId)
     const binding = record !== undefined && record.backend === backend ? record : undefined
     const provider = this.registry.create(backend)
-    const configurable = provider as PermissionConfigurableProvider
-    configurable.setPermissionResolver?.(request => this.permissions.resolve(agent, request, options.signal ?? new AbortController().signal))
-    await this.syncSandbox(provider, agent)
     const cwd = agent.session.header.cwd
     if (cwd === undefined) throw new Error('agent session has no working directory')
     const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined

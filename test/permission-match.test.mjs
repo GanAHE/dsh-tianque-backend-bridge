@@ -42,3 +42,7 @@ test('allow-always prefers the allow_always option', () => {
   )
   assert.equal(option.id, 'aa')
 })
+
+test('single approval cannot fall back to a persistent grant', () => {
+  assert.equal(matchPermissionOption([{ kind: 'allow_always', id: 'a' }], { kind: 'allow', scope: 'once' }), undefined)
+})

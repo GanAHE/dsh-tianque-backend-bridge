@@ -53,22 +53,22 @@ test('the model refresh recovers an effort list that was stale after a resume', 
   assert.equal(acp.session.thinking, 'max')
 })
 
-test('an agent without an effort option accepts any level locally', async () => {
+test('an agent without an effort option does not claim an unconfirmed level', async () => {
   const acp = providerWith(async () => ({ configOptions: [select('model', 'laptop/model-a', ['laptop/model-a'])] }))
   acp.configOptions = [select('model', 'laptop/model-a', ['laptop/model-a'])]
 
   await acp.setThinking('max')
 
-  assert.equal(acp.session.thinking, 'max')
+  assert.equal(acp.session.thinking, '')
 })
 
-test('a rejected mode keeps the previous mode and does not throw', async () => {
+test('a rejected mode keeps the previous mode and stops the turn', async () => {
   const acp = providerWith(async (_method, params) => {
     if (params.configId === 'mode') throw new Error('Invalid params: mode not found: plan')
     return { configOptions: acp.configOptions }
   })
 
-  await acp.setPlanMode(true)
+  await assert.rejects(acp.setPlanMode(true), /模式切换失败/)
 
   assert.equal(acp.session.planMode, false)
 })

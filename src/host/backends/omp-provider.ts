@@ -365,7 +365,11 @@ export class OmpBackendProvider implements BackendProvider {
         }
       }
       if (input.thinking !== undefined) await client.setThinking(input.thinking)
-      yield* client.prompt(input.text, input.images ?? [], input.signal, 'auxiliary')
+      for await (const event of client.prompt(input.text, input.images ?? [], input.signal, 'auxiliary')) {
+        if (event.type === 'permission') {
+          client.respondExtensionUi(event.request.id, { type: 'extension_ui_response', id: event.request.id, cancelled: true })
+        } else yield event
+      }
     } finally {
       await client.close()
     }
@@ -381,6 +385,8 @@ export class OmpBackendProvider implements BackendProvider {
     // 客户端会在 provider 改名后把旧选择器修回目录里的新名字，这里记录真正生效的值。
     this.session.model = await this.client.setModel(model)
   }
+
+  getThinking(): string | undefined { return this.session?.thinking }
 
   async setThinking(level: string): Promise<void> {
     if (this.client === undefined || this.session === undefined) throw new Error('OMP session is not open')
@@ -408,9 +414,9 @@ export class OmpBackendProvider implements BackendProvider {
   }
 
   async handlePermission(request: BackendPermissionRequest): Promise<BackendPermissionDecision> {
-    const decision = this.options.resolvePermission === undefined
+    const decision = this.session?.planMode || this.options.resolvePermission === undefined
       ? { kind: 'reject', scope: 'once' } as const
-      : await this.options.resolvePermission(request)
+      : await this.options.resolvePermission(request).catch(() => ({ kind: 'cancel' } as const))
     const option = matchPermissionOption(request.options, decision)
     if (decision.kind === 'cancel' || option === undefined) {
       this.client?.respondExtensionUi(request.id, { type: 'extension_ui_response', id: request.id, cancelled: true })

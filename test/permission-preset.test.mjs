@@ -60,25 +60,23 @@ test('read-only sandbox rejects backend approval requests', async () => {
 test('workspace-write asks through DSH approval and includes tool info + cwd in the reason', async () => {
   const { bridge, calls } = makeBridge()
   const decision = await bridge.resolve(agent('session-1', 'D:/Code/AIPlugins'), request(), signal)
-  assert.deepEqual(decision, { kind: 'allow', scope: 'always' })
+  assert.deepEqual(decision, { kind: 'allow', scope: 'once' })
   assert.equal(calls.asks, 1)
   assert.ok(calls.lastReason.includes('Allow tool: bash'))
   assert.ok(calls.lastReason.includes('echo hi'))
   assert.ok(calls.lastReason.includes('D:/Code/AIPlugins'))
 })
 
-test('a remembered "always allow" applies under the same preset and resets on preset switch', async () => {
+test('allow once never authorizes another command and read-only denies immediately', async () => {
   const { bridge, calls, setPreset } = makeBridge()
   await bridge.resolve(agent(), request(), signal)
   assert.equal(calls.asks, 1)
-  // 同预设下同名工具不再弹窗
-  await bridge.resolve(agent(), request(), signal)
-  assert.equal(calls.asks, 1)
-  // 切换到只读预设：旧的始终允许失效
+  await bridge.resolve(agent(), request({ description: 'different command' }), signal)
+  assert.equal(calls.asks, 2)
   setPreset('read-only')
   const rejected = await bridge.resolve(agent(), request(), signal)
   assert.deepEqual(rejected, { kind: 'reject', scope: 'once' })
-  assert.equal(calls.asks, 1)
+  assert.equal(calls.asks, 2)
 })
 
 test('cancel maps to cancel and reject/unavailable map to reject', async () => {
@@ -100,4 +98,12 @@ test('specOf exposes the active preset spec and hides custom presets', () => {
   assert.deepEqual(bridge.specOf(agent()), { sandbox: 'read-only', approval: 'ask' })
   setPreset('custom')
   assert.equal(bridge.specOf(agent()), undefined)
+})
+
+test('aborting an approval releases the turn even if the approval service never replies', async () => {
+  const bridge = new PermissionBridge({ get: name => name === 'approval' ? { request: () => new Promise(() => {}) } : undefined })
+  const controller = new AbortController()
+  const pending = bridge.resolve(agent(), request(), controller.signal)
+  controller.abort()
+  assert.deepEqual(await pending, { kind: 'cancel' })
 })

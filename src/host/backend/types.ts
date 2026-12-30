@@ -157,6 +157,7 @@ export interface BackendProvider {
   prompt(input: BackendPrompt): AsyncIterable<BackendEvent>
   cancel(): Promise<void>
   setModel(model: string): Promise<void>
+  getThinking?(): string | undefined
   setThinking(level: string): Promise<void>
   setPlanMode(enabled: boolean): Promise<void>
   /**

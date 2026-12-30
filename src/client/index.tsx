@@ -1881,7 +1881,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
             Codex 通过 ACP 适配器接入：默认 <code>npx -y @agentclientprotocol/codex-acp@2.16.1</code>，
             登录沿用本机 Codex（<code>~/.codex/auth.json</code>）。参数里固定了版本号时，更新包后请同步改这里的版本。
             DSH 的 Plan 映射为 Codex 的 <code>collaboration_mode=plan</code>，思考档位走 <code>reasoning_effort</code>；
-            权限沙箱 <code>mode</code>（read-only / workspace-write / agent / agent-full-access）由 Codex 自己决定，
+            每轮发送前同步 DSH 标准权限预设到 Codex 的 <code>mode</code>，无法确认时停止发送。
             外部进程不受 DSH sandbox 约束。
           </p>
         ) : null}

@@ -380,7 +380,7 @@ test('a rejected sandbox mapping is surfaced instead of silently ignored', async
     onStderr: line => warnings.push(line),
   })
   await acp.createSession({ cwd: process.cwd() })
-  await acp.setPermissionSandbox('read-only')
+  await assert.rejects(acp.setPermissionSandbox('read-only'), /权限同步失败/)
   assert.ok(warnings.some(line => line.includes('无法映射')), warnings.join('|'))
   await acp.dispose()
 })
@@ -517,7 +517,7 @@ test('v2 permission requests use subject instead of toolCall and are answered', 
   assert.equal(seen.length, 1)
   assert.equal(seen[0].toolName, 'execute')
   assert.equal(seen[0].title, 'Run command')
-  assert.equal(seen[0].description, 'needs approval')
+  assert.equal(seen[0].description, 'run tests\nneeds approval')
   assert.equal(agent.state.permissionResponse?.result?.outcome?.outcome, 'selected')
   assert.equal(agent.state.permissionResponse?.result?.outcome?.optionId, 'allow')
   await acp.dispose()
@@ -545,6 +545,7 @@ test('v2 permission request with a command subject still reaches the resolver', 
   assert.equal(seen.length, 1)
   assert.equal(seen[0].toolName, 'command')
   assert.equal(seen[0].id, 'ses_stub:cm-1')
+  assert.equal(seen[0].description, 'npm test')
   await acp.dispose()
 })
 
@@ -567,6 +568,32 @@ test('v2 usage_update with null fields is ignored instead of corrupting context 
   assert.equal(contexts.length, 1)
   assert.equal(contexts[0].used, 1000)
   assert.equal(contexts[0].size, 262144)
+  await acp.dispose()
+})
+
+test('v2 per-model effort discovery sends set_config_option with the required type', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-a', 'gpt-b'],
+    efforts: { 'gpt-a': ['low', 'high'], 'gpt-b': ['low', 'max'] },
+    v2: true,
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  const models = await acp.listModels()
+  assert.deepEqual(models[0].reasoning.efforts.map(entry => entry.id), ['low', 'high'])
+  assert.deepEqual(models[1].reasoning.efforts.map(entry => entry.id), ['low', 'max'])
+  await acp.dispose()
+})
+
+
+test('v2 auxiliary promptOnce deletes its temporary session so it never shows in Codex', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, v2: true, deleteSession: true,
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  for await (const _event of acp.promptOnce({
+    text: 'generate title', signal: new AbortController().signal, model: 'gpt-6.3-astra', cwd: process.cwd(),
+  })) { /* drain */ }
+  assert.ok(agent.state.deletes >= 1, 'auxiliary session must be deleted')
   await acp.dispose()
 })
 
@@ -604,4 +631,24 @@ test('Codex ACP v2 update-only tools survive terminal chunks, snapshots and empt
     const results = log.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0].text)
     assert.deepEqual(results.slice(-2), ['结果正常', '文件内容'])
   } finally { await acp.dispose() }
+})
+
+test('ACP pre-abort skips dispatch and auxiliary approvals are denied', async t => {
+  const agent = createStubAgent({
+    models: ['m'], efforts: { m: ['low'] }, v2: true,
+    permissionRequest: {
+      sessionId: 'ses_stub', title: 'Run command', subject: { type: 'command', command: 'echo test', cwd: process.cwd() },
+      options: [{ optionId: 'no', name: 'Reject', kind: 'reject_once' }],
+    },
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  t.after(() => acp.dispose())
+  await acp.createSession({ cwd: process.cwd() })
+  await assert.rejects(acp.prompt({ text: 'abort', signal: AbortSignal.abort() }).next(), { name: 'AbortError' })
+  assert.equal(agent.state.prompts, 0)
+  await acp.dispose()
+  for await (const event of acp.promptOnce({ text: 'title', signal: new AbortController().signal, model: 'm', cwd: process.cwd() })) {
+    if (event.type === 'permission') await acp.handlePermission(event.request)
+  }
+  assert.equal(agent.state.permissionResponse?.result?.outcome?.optionId, 'no')
 })

@@ -538,6 +538,11 @@ export class AcpBackendProvider implements BackendProvider {
   private async discoverModelEfforts(connection: AcpConnectionLike, sessionId: string, modelValues: string[]): Promise<void> {
     if (modelValues.length > EFFORT_PROBE_LIMIT) return
     const deadline = Date.now() + EFFORT_PROBE_BUDGET_MS
+    // v2 的 set_config_option 必须带 type（同 applyConfigOption）；漏掉的话每个模型的档位
+    // 探测都 Invalid params，只能退回当前模型的档位列表。
+    const modelType = this.protocolUsed === 2
+      ? (configOption(this.configOptions, this.configIds.model)?.type === 'boolean' ? 'boolean' : 'id')
+      : undefined
     for (const value of modelValues) {
       if (this.modelEfforts.has(value)) continue
       const remaining = deadline - Date.now()
@@ -549,6 +554,7 @@ export class AcpBackendProvider implements BackendProvider {
         const response = await withTimeout(connection.agent.request(methods.agent.session.setConfigOption, {
           sessionId,
           configId: this.configIds.model,
+          ...(modelType === undefined ? {} : { type: modelType }),
           value,
         }), Math.min(EFFORT_PROBE_TIMEOUT_MS, remaining))
         const option = configOption(response.configOptions, this.configIds.effort)
@@ -735,6 +741,7 @@ export class AcpBackendProvider implements BackendProvider {
     } finally {
       input.signal.removeEventListener('abort', onAbort)
       disarm()
+      this.clearPermissions()
       this.queue = undefined
     }
   }
@@ -752,9 +759,6 @@ export class AcpBackendProvider implements BackendProvider {
     let rearm = (): void => undefined
     let disarm = (): void => undefined
     const queue = new AsyncQueue<BackendEvent>(() => rearm())
-    const watch = this.watchStall(queue)
-    rearm = watch.rearm
-    disarm = watch.disarm
     let sessionId: string | undefined
     try {
       const response = await withTimeout(connection.agent.request(methods.agent.session.new, {
@@ -772,9 +776,15 @@ export class AcpBackendProvider implements BackendProvider {
         planMode: false,
       }
       // 文本增量走 session/update；不挂 queue 就只会拿到 usage，压缩摘要会是空的。
+      this.projection = new AcpProjection()
       this.queue = queue
       if (input.model !== '') await this.setModel(input.model).catch(() => undefined)
       if (input.thinking !== undefined) await this.setThinking(input.thinking).catch(() => undefined)
+      if (this.options.sandboxModes?.['read-only']) await this.setPermissionSandbox('read-only')
+      input.signal.throwIfAborted()
+      const watch = this.watchStall(queue)
+      rearm = watch.rearm
+      disarm = watch.disarm
       const prompt: ContentBlock[] = [{ type: 'text', text: input.text }]
       for (const image of input.images ?? []) prompt.push({ type: 'image', data: image.data, mimeType: image.mimeType })
       const responsePromise = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt })
@@ -808,9 +818,15 @@ export class AcpBackendProvider implements BackendProvider {
       yield { type: 'complete', stopReason: 'error' }
     } finally {
       disarm()
+      this.clearPermissions()
       this.queue = undefined
       if (sessionId !== undefined) {
-        await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined)
+        await withTimeout(connection.agent.request(methods.agent.session.close, { sessionId }), 3000).catch(() => undefined)
+        // 辅助请求（标题 / 压缩摘要）是临时会话：不删就会作为幽灵会话留在 Codex
+        // 官方列表里（实测有一条标题「user: Generate the session title …」的假会话）。
+        if (this.capabilities.canDeleteSession) {
+          await withTimeout(connection.agent.request(methods.agent.session.delete, { sessionId }), 3000).catch(() => undefined)
+        }
       }
       this.session = undefined
       await this.closeConnection()
@@ -883,6 +899,14 @@ export class AcpBackendProvider implements BackendProvider {
       }
       case 'config_option_update':
         this.configOptions = update.configOptions
+        if (this.session) {
+          const model = configOption(this.configOptions, this.configIds.model)
+          const effort = configOption(this.configOptions, this.configIds.effort)
+          const plan = configOption(this.configOptions, this.planConfig().id)
+          if (model) this.session.model = currentValue(model)
+          if (effort) this.session.thinking = currentValue(effort)
+          if (plan) this.session.planMode = this.isPlanValue(currentValue(plan))
+        }
         return undefined
       default:
         debug(`unprojected session update ${String((update as { sessionUpdate?: string }).sessionUpdate)} id=${this.id}`)
@@ -899,6 +923,7 @@ export class AcpBackendProvider implements BackendProvider {
       description?: string
       subject?: {
         type?: string
+        command?: string
         toolCall?: { toolCallId?: string; kind?: string; title?: string }
         toolCallId?: string
       }
@@ -908,12 +933,16 @@ export class AcpBackendProvider implements BackendProvider {
     const commandSubject = shape.subject?.type === 'command' ? shape.subject : undefined
     const toolCallId = toolCall?.toolCallId ?? commandSubject?.toolCallId
     this.permissionCounter = (this.permissionCounter ?? 0) + 1
+    if (!this.queue || this.session?.id !== params.sessionId) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    const detail = [commandSubject?.command ?? toolCall?.title, shape.description]
+      .filter((value, index, values) => typeof value === 'string' && value && value !== shape.title && values.indexOf(value) === index)
+      .join('\n')
     const request: BackendPermissionRequest = {
       id: `${params.sessionId}:${toolCallId ?? `permission-${this.permissionCounter}`}`,
       sessionId: params.sessionId,
       toolName: toolCall?.kind ?? (commandSubject !== undefined ? 'command' : 'tool'),
       title: shape.title ?? toolCall?.title ?? `${this.id} approval`,
-      ...(typeof shape.description === 'string' && shape.description !== '' ? { description: shape.description } : {}),
+      ...(detail ? { description: detail } : {}),
       options: params.options.map(option => ({
         id: option.optionId,
         name: option.name,
@@ -921,11 +950,17 @@ export class AcpBackendProvider implements BackendProvider {
       })),
       raw: params,
     }
-    this.queue?.push({ type: 'permission', request })
+    if (this.permissions.has(request.id)) request.id += ':' + this.permissionCounter
+    this.queue.push({ type: 'permission', request })
     debug(`permission requested ${request.id}`)
     return new Promise(resolve => {
       this.permissions.set(request.id, { request, resolve })
     })
+  }
+
+  private clearPermissions(): void {
+    for (const pending of this.permissions.values()) pending.resolve({ outcome: { outcome: 'cancelled' } })
+    this.permissions.clear()
   }
 
   async cancel(): Promise<void> {
@@ -933,21 +968,21 @@ export class AcpBackendProvider implements BackendProvider {
     await this.connection.agent.notify(methods.agent.session.cancel, { sessionId: this.session.id })
   }
 
-  /** 该 agent 没有对应 configOption 时只更新本地状态、不发请求（P1-8）。 */
+  /** 配置缺失时不能把本地选择当成后端已生效的状态。 */
   private async applyConfigOption(configId: string, value: string): Promise<void> {
     const connection = this.connection
     const session = this.session
     if (connection === undefined || session === undefined) throw new Error(`${this.id} session is not open`)
     const option = configOption(this.configOptions, configId)
-    if (option === undefined) return
-    const response = await connection.agent.request(methods.agent.session.setConfigOption, {
+    if (option === undefined) throw new Error(this.id + ' 不支持配置 ' + configId)
+    const response = await withTimeout(connection.agent.request(methods.agent.session.setConfigOption, {
       sessionId: session.id,
       configId,
       // v2 的 set_config_option 把值做成 union：必须带 type。codex-acp v2 实测
       // params.type 不在 {'boolean','id'} 对应选项类型时直接 Invalid params。
       ...(this.protocolUsed === 2 ? { type: option.type === 'boolean' ? 'boolean' : 'id' } : {}),
       value,
-    })
+    }), 15_000)
     this.configOptions = response.configOptions
   }
 
@@ -955,6 +990,7 @@ export class AcpBackendProvider implements BackendProvider {
     if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
     if (this.session.model === model) return
     await this.applyConfigOption(this.configIds.model, model)
+    if (currentValue(configOption(this.configOptions, this.configIds.model)) !== model) throw new Error('后端未确认模型切换：' + model)
     this.session.model = model
     // effort 档位随模型变化（opencode 会重置到该模型默认档），本地的旧值不可信；
     // 用后端返回的当前值覆盖，避免下一轮把「上一模型的档位」当成已经生效而跳过下发。
@@ -962,8 +998,14 @@ export class AcpBackendProvider implements BackendProvider {
     this.session.thinking = option === undefined ? '' : currentValue(option)
   }
 
+  getThinking(): string | undefined { return this.session?.thinking }
+
   async setThinking(level: string): Promise<void> {
     if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
+    if (!configOption(this.configOptions, this.configIds.effort)) {
+      this.session.thinking = ''
+      return
+    }
     if (this.session.thinking === level) return
     if (await this.tryEffort(level)) {
       this.session.thinking = level
@@ -995,7 +1037,7 @@ export class AcpBackendProvider implements BackendProvider {
   private async tryEffort(level: string): Promise<boolean> {
     try {
       await this.applyConfigOption(this.configIds.effort, level)
-      return true
+      return currentValue(configOption(this.configOptions, this.configIds.effort)) === level
     } catch (error) {
       recordEvent('acp', `effort ${level} rejected for ${this.session?.model ?? ''}: ${error instanceof Error ? error.message : String(error)}`)
       debug(`effort ${level} rejected: ${error instanceof Error ? error.message : String(error)}`)
@@ -1016,10 +1058,13 @@ export class AcpBackendProvider implements BackendProvider {
   /** 把 DSH 沙箱预设落到 agent 的权限模式；映射缺失或值相同则不动。 */
   async setPermissionSandbox(sandbox: string): Promise<void> {
     const value = this.options.sandboxModes?.[sandbox]
-    if (value === undefined || this.connection === undefined || this.session === undefined) return
-    if (this.lastSandbox === sandbox) return
+    if (!this.options.sandboxModes) return
+    if (!value || !this.connection || !this.session) throw new Error(this.id + ' 无法应用沙箱 ' + sandbox)
+    const active = () => currentValue(configOption(this.configOptions, this.configIds.mode))
+    if (this.lastSandbox === sandbox && active() === value) return
     try {
       await this.applyConfigOption(this.configIds.mode, value)
+      if (active() !== value) throw new Error('后端未确认权限变更')
       this.lastSandbox = sandbox
       recordEvent('acp', `sandbox ${sandbox} -> mode ${value} id=${this.id}`)
     } catch (error) {
@@ -1027,23 +1072,24 @@ export class AcpBackendProvider implements BackendProvider {
       const reason = error instanceof Error ? error.message : String(error)
       recordEvent('acp', `sandbox ${sandbox} (mode ${value}) rejected id=${this.id}: ${reason}`)
       this.options.onStderr?.(`[${this.id}] DSH 权限预设 ${sandbox} 无法映射到后端模式 ${value}：${reason}`)
+      throw new Error(this.id + ' 权限同步失败，已停止本轮：' + reason)
     }
   }
 
   async setPlanMode(enabled: boolean): Promise<void> {
     if (this.connection === undefined || this.session === undefined) throw new Error(`${this.id} session is not open`)
-    if (this.session.planMode === enabled) return
     const plan = this.planConfig()
+    const option = configOption(this.configOptions, plan.id)
+    if (this.session.planMode === enabled && (!option || this.isPlanValue(currentValue(option)) === enabled)) return
     const value = enabled ? plan.plan : plan.build
     try {
       await this.applyConfigOption(plan.id, value)
+      if (currentValue(configOption(this.configOptions, plan.id)) !== value) throw new Error('后端未确认模式变更')
       this.session.planMode = enabled
     } catch (error) {
-      // 后端不支持该 mode 时保持原状，同样不中断本轮；但要留下可诊断的记录，
-      // 否则用户以为 Plan 生效了，实际后端仍在可写模式。
       const reason = error instanceof Error ? error.message : String(error)
       recordEvent('acp', `mode ${value} rejected id=${this.id}: ${reason}`)
-      debug(`mode ${value} rejected: ${reason}`)
+      throw new Error(this.id + ' 模式切换失败，已停止本轮：' + reason)
     }
   }
 
@@ -1051,11 +1097,11 @@ export class AcpBackendProvider implements BackendProvider {
     const pending = this.permissions.get(request.id)
     const decision = this.options.resolvePermission === undefined
       ? { kind: 'reject', scope: 'once' } as const
-      : await this.options.resolvePermission(request)
+      : await this.options.resolvePermission(request).catch(() => ({ kind: 'cancel' } as const))
     const option = matchPermissionOption(request.options, decision)
     if (decision.kind === 'cancel' || option === undefined) pending?.resolve({ outcome: { outcome: 'cancelled' } })
     else pending?.resolve({ outcome: { outcome: 'selected', optionId: option.id } })
-    this.permissions.delete(request.id)
+    if (this.permissions.get(request.id) === pending) this.permissions.delete(request.id)
     return decision
   }
 
@@ -1074,12 +1120,14 @@ export class AcpBackendProvider implements BackendProvider {
       this.queue.push({ type: 'complete', stopReason: 'error', failure: bridgeTeardownFailure() })
       this.queue.close()
     }
+    this.clearPermissions()
     if (this.connection !== undefined && this.session !== undefined) {
-      await this.connection.agent.request(methods.agent.session.close, { sessionId: this.session.id }).catch(() => undefined)
+      await withTimeout(this.connection.agent.request(methods.agent.session.close, { sessionId: this.session.id }), 3000).catch(() => undefined)
     }
     this.session = undefined
     this.queue = undefined
-    this.permissions.clear()
+    this.lastSandbox = undefined
+    this.context = undefined
     await this.closeConnection()
   }
 }

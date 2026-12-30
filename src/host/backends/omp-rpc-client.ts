@@ -81,11 +81,12 @@ export function ompPermissionRequest(frame: Record<string, unknown>, sessionId: 
     options: options.flatMap((option, index) => {
       if (typeof option !== 'string') return []
       const normalized = option.trim().toLowerCase()
-      const kind = normalized.includes('always') || normalized.includes('session')
-        ? 'allow_always'
-        : normalized.includes('reject') || normalized.includes('deny')
-          ? 'reject_once'
-          : 'allow_once'
+      const persistent = /\b(always|session)\b/.test(normalized)
+      const deny = /\b(reject|deny|disallow|cancel|no|never)\b/.test(normalized)
+      if (!deny && !/\b(allow|approve|yes)\b/.test(normalized)) return []
+      const kind = deny
+        ? persistent ? 'reject_always' : 'reject_once'
+        : persistent ? 'allow_always' : 'allow_once'
       return [{ id: String(index), name: option, kind } as const]
     }),
     raw: frame,

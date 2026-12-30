@@ -13,15 +13,6 @@ interface PermissionPresetsLike {
 }
 
 export class PermissionBridge {
-  /**
-   * 会话内"始终允许"缓存：key → 记住时的权限预设签名（预设切换即失效）。
-   *
-   * DSH 审批只返回 allowed-once，没有"本会话不再询问"；用户对某个工具明确允许过
-   * 一次、且外层 agent 提供 allow_always 选项时，同会话同名工具在**同一权限预设下**
-   * 的后续请求不再弹窗（首次弹窗的理由里会说明这一点）。
-   */
-  private readonly approved = new Map<string, string>()
-
   constructor(private readonly ctx: Context) {}
 
   /** 读取会话当前的 DSH 权限预设（沙箱 + 审批策略）；缺失/自定义状态返回 undefined。 */
@@ -49,13 +40,8 @@ export class PermissionBridge {
   }
 
   async resolve(agent: Agent, request: BackendPermissionRequest, signal: AbortSignal): Promise<BackendPermissionDecision> {
-    const key = `${String(agent.id)}:${request.toolName}`
+    if (signal.aborted) return { kind: 'cancel' }
     const preset = this.presetOf(agent)
-    const signature = preset?.signature ?? 'default'
-    if (this.approved.get(key) === signature) return { kind: 'allow', scope: 'always' }
-    // 权限预设切换过：旧的"始终允许"不再作数，重新判定。
-    if (this.approved.has(key)) this.approved.delete(key)
-
     const spec = preset?.spec
     if (spec?.sandbox === 'danger-full-access' && spec.approval === 'never') {
       return { kind: 'allow', scope: 'always' }
@@ -70,26 +56,31 @@ export class PermissionBridge {
       | undefined
     if (approval === undefined) return { kind: 'reject', scope: 'once' }
 
-    const canAlways = request.options.some(option => option.kind === 'allow_always')
     const header = (agent.session as unknown as { header?: { cwd?: string } } | undefined)?.header
     const cwd = header?.cwd
-    const outcome = await approval.request({
-      agent,
-      toolName: `backend:${request.toolName}`,
-      reason: [
-        request.title,
-        request.description,
-        cwd === undefined || cwd === '' ? '' : `工作目录：${cwd}`,
-        canAlways ? '允许后本会话内该工具不再询问（切换权限预设后重新询问）。' : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      signal,
-    })
-    if (outcome === 'allowed-once') {
-      if (canAlways) this.approved.set(key, signature)
-      return { kind: 'allow', scope: canAlways ? 'always' : 'once' }
+    // 部分宿主实现只关闭弹窗而不结束审批 Promise，不能让取消后的会话一直占用队列。
+    let cancel!: () => void
+    const aborted = new Promise<string>(resolve => { cancel = () => resolve('cancelled') })
+    signal.addEventListener('abort', cancel, { once: true })
+    let outcome: string
+    try {
+      outcome = await Promise.race([aborted, approval.request({
+        agent,
+        toolName: `backend:${request.toolName}`,
+        reason: [
+          request.title,
+          request.description,
+          cwd === undefined || cwd === '' ? '' : `工作目录：${cwd}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        signal,
+      })])
+    } finally {
+      signal.removeEventListener('abort', cancel)
     }
+    if (signal.aborted || this.presetOf(agent)?.signature !== preset?.signature) return { kind: 'cancel' }
+    if (outcome === 'allowed-once') return { kind: 'allow', scope: 'once' }
     if (outcome === 'cancelled') return { kind: 'cancel' }
     // 'rejected' / 'unavailable' 都按拒绝处理（fail closed）。
     return { kind: 'reject', scope: 'once' }

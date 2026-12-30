@@ -11,8 +11,9 @@ export function matchPermissionOption(
   decision: BackendPermissionDecision,
 ): BackendPermissionRequest['options'][number] | undefined {
   if (decision.kind === 'cancel') return undefined
+  if (decision.kind === 'allow' && decision.scope === 'once') return options.find(option => option.kind === 'allow_once')
   const preferred = decision.kind === 'allow'
-    ? decision.scope === 'always' ? ['allow_always', 'allow_once'] : ['allow_once', 'allow_always']
+    ? ['allow_always', 'allow_once']
     : decision.scope === 'always' ? ['reject_always', 'reject_once'] : ['reject_once', 'reject_always']
   for (const kind of preferred) {
     const exact = options.find(option => option.kind === kind)
