@@ -50,6 +50,7 @@ export interface Config {
     enabled: boolean
     command: string
     cwd: string
+    stallTimeoutMs?: number
     overlayPath: string
     sessionsDir: string
     update: UpdateMapping
@@ -58,6 +59,7 @@ export interface Config {
     enabled: boolean
     command: string
     cwd: string
+    stallTimeoutMs?: number
     dataDir: string
     /** 模型 id → 上下文窗口；优先于 opencode 配置/models.dev 缓存。 */
     contextWindows: Record<string, number>
@@ -68,6 +70,7 @@ export interface Config {
     command: string
     args: string[]
     cwd: string
+    stallTimeoutMs?: number
     homeDir: string
     /** Codex model id → context window override, used when ACP does not expose a window. */
     contextWindows: Record<string, number>
@@ -134,6 +137,7 @@ export const Config = z.object({
     enabled: z.boolean().default(true),
     command: z.string().default('omp'),
     cwd: z.string().default(process.cwd()),
+    stallTimeoutMs: z.number().default(120000),
     overlayPath: z.string().default(''),
     sessionsDir: z.string().default(''),
     update: updateMapping,
@@ -141,6 +145,7 @@ export const Config = z.object({
     enabled: true,
     command: 'omp',
     cwd: process.cwd(),
+    stallTimeoutMs: 120000,
     overlayPath: '',
     sessionsDir: '',
     update: { manager: 'npm', package: '' },
@@ -149,6 +154,7 @@ export const Config = z.object({
     enabled: z.boolean().default(true),
     command: z.string().default('opencode'),
     cwd: z.string().default(process.cwd()),
+    stallTimeoutMs: z.number().default(120000),
     dataDir: z.string().default(''),
     contextWindows: z.dict(z.number()).default({}),
     update: updateMapping,
@@ -156,6 +162,7 @@ export const Config = z.object({
     enabled: true,
     command: 'opencode',
     cwd: process.cwd(),
+    stallTimeoutMs: 120000,
     dataDir: '',
     contextWindows: {},
     update: { manager: 'npm', package: '' },
@@ -165,6 +172,7 @@ export const Config = z.object({
     command: z.string().default('npx'),
     args: z.array(z.string()).default(['-y', '@agentclientprotocol/codex-acp@2.16.1']),
     cwd: z.string().default(process.cwd()),
+    stallTimeoutMs: z.number().default(120000),
     homeDir: z.string().default(''),
     contextWindows: z.dict(z.number()).default({}),
     update: updateMapping,
@@ -173,6 +181,7 @@ export const Config = z.object({
     command: 'npx',
     args: ['-y', '@agentclientprotocol/codex-acp@2.16.1'],
     cwd: process.cwd(),
+    stallTimeoutMs: 120000,
     homeDir: '',
     contextWindows: {},
     update: { manager: 'npm', package: '@agentclientprotocol/codex-acp' },
@@ -311,6 +320,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       return new OmpBackendProvider({
         command: options.command,
         cwd: options.cwd,
+        stallTimeoutMs: options.stallTimeoutMs,
         overlayPath: options.overlayPath === '' ? undefined : options.overlayPath,
         onStderr: line => {
           recordEvent('omp', line)
@@ -325,6 +335,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         id: 'opencode',
         command: resolveOpenCodeCommand(options.command),
         cwd: options.cwd,
+        stallTimeoutMs: options.stallTimeoutMs,
         onStderr: line => {
           recordEvent('opencode', line)
           ctx.logger.warn(`[opencode] ${line}`)
@@ -344,6 +355,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         command: options.command,
         args: options.args,
         cwd: options.cwd,
+        stallTimeoutMs: options.stallTimeoutMs,
         contextWindow: model => options.contextWindows?.[model],
         configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
         planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },

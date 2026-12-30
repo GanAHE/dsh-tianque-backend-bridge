@@ -21,6 +21,7 @@ export interface OmpRpcClientOptions {
   cwd: string
   env?: NodeJS.ProcessEnv
   startTimeoutMs?: number
+  stallTimeoutMs?: number
   ephemeral?: boolean
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess
   onStderr?: (line: string) => void
@@ -498,16 +499,31 @@ export class OmpRpcClient extends EventEmitter {
   }
 
   async *prompt(text: string, images: Array<{ data: string; mimeType: string }>, signal: AbortSignal, sessionId: string): AsyncIterable<BackendEvent> {
+    signal.throwIfAborted()
     const queue = new AsyncQueue<BackendEvent>()
     const id = `prompt-${++this.nextId}`
     let finished = false
+    const stall = this.options.stallTimeoutMs ?? 120_000
+    let timer: NodeJS.Timeout | undefined
+    const rearm = (): void => {
+      clearTimeout(timer)
+      if (stall <= 0 || finished) return
+      timer = setTimeout(() => {
+        if (this.hostToolCalls.size > 0) { rearm(); return }
+        void this.cancel().catch(() => undefined)
+        queue.fail(new Error('OMP 后端长时间没有响应，已停止本轮'))
+      }, stall)
+      timer.unref()
+    }
     const finish = (stopReason: string, failure?: BackendEventFailure): void => {
       if (finished) return
       finished = true
+      clearTimeout(timer)
       queue.push({ type: 'complete', stopReason, ...(failure === undefined ? {} : { failure }) })
       queue.close()
     }
     const onFrame = (frame: Record<string, unknown>): void => {
+      if (frame.type !== 'response') rearm()
       if (frame.type === 'message_update') {
         const event = frame.assistantMessageEvent
         if (event !== null && typeof event === 'object') {
@@ -539,18 +555,24 @@ export class OmpRpcClient extends EventEmitter {
       void this.request('abort').catch(() => undefined)
       finish('cancelled')
     }
+    rearm()
     this.on('frame', onFrame)
     this.activePrompt = failure => finish('error', failure)
     signal.addEventListener('abort', onAbort, { once: true })
-    if (signal.aborted) onAbort()
     void this.request('prompt', { message: text, images: images.map(image => ({ type: 'image', data: image.data, mimeType: image.mimeType })), id })
       .then(result => {
         if (result !== null && typeof result === 'object' && (result as Record<string, unknown>).agentInvoked === false) finish('completed')
       })
       .catch(error => queue.fail(error instanceof Error ? error : new Error(String(error))))
     try {
-      yield* queue
+      for await (const event of queue) {
+        if (event.type === 'permission') clearTimeout(timer)
+        yield event
+        if (event.type === 'permission') rearm()
+      }
     } finally {
+      clearTimeout(timer)
+      this.pending.delete(id)
       this.activePrompt = undefined
       signal.removeEventListener('abort', onAbort)
       this.off('frame', onFrame)

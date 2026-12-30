@@ -669,6 +669,7 @@ export class AcpBackendProvider implements BackendProvider {
     const arm = (): void => {
       clearTimeout(timer)
       timer = setTimeout(() => {
+        if (this.permissions.size > 0) { arm(); return }
         recordEvent('acp', `prompt stalled id=${this.id} after ${ms}ms`)
         void this.cancel().catch(() => undefined)
         queue.fail(new Error(`${this.id} 后端 ${Math.round(ms / 1000)} 秒内没有任何响应（上游可能报错或正在重试），已中止本轮；可重试或检查后端登录/网络`))

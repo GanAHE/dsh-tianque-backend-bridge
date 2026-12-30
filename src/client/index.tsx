@@ -17,6 +17,7 @@ interface BackendSettings {
   enabled: boolean
   command: string
   cwd: string
+  stallTimeoutMs?: number
   args?: string[]
   contextWindows?: Record<string, number>
   homeDir?: string
@@ -1797,6 +1798,10 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
           <label style={labelStyle}>可执行文件
             <input style={inputStyle} value={entry.command} onChange={event => onPatch({ command: event.target.value })} />
           </label>
+          <label style={labelStyle}>静默超时（毫秒，0 表示关闭）
+            <input type="number" min={0} step={1000} style={inputStyle} value={entry.stallTimeoutMs ?? 120000}
+              onChange={event => onPatch({ stallTimeoutMs: Math.max(0, Number(event.target.value)) })} />
+          </label>
           <label style={labelStyle}>默认工作目录
             <input style={inputStyle} value={entry.cwd} onChange={event => onPatch({ cwd: event.target.value })} />
           </label>
@@ -2304,12 +2309,14 @@ export function apply(ctx: Context): void {
         { op: 'set', path: ['omp', 'enabled'], value: value.omp.enabled },
         { op: 'set', path: ['omp', 'command'], value: value.omp.command },
         { op: 'set', path: ['omp', 'cwd'], value: value.omp.cwd },
+        { op: 'set', path: ['omp', 'stallTimeoutMs'], value: value.omp.stallTimeoutMs ?? 120000 },
         { op: 'set', path: ['omp', 'overlayPath'], value: value.omp.overlayPath },
         { op: 'set', path: ['omp', 'sessionsDir'], value: value.omp.sessionsDir },
         { op: 'set', path: ['omp', 'update'], value: value.omp.update },
         { op: 'set', path: ['opencode', 'enabled'], value: value.opencode.enabled },
         { op: 'set', path: ['opencode', 'command'], value: value.opencode.command },
         { op: 'set', path: ['opencode', 'cwd'], value: value.opencode.cwd },
+        { op: 'set', path: ['opencode', 'stallTimeoutMs'], value: value.opencode.stallTimeoutMs ?? 120000 },
         { op: 'set', path: ['opencode', 'dataDir'], value: value.opencode.dataDir },
         { op: 'set', path: ['opencode', 'contextWindows'], value: value.opencode.contextWindows ?? {} },
         { op: 'set', path: ['opencode', 'update'], value: value.opencode.update },
@@ -2317,6 +2324,7 @@ export function apply(ctx: Context): void {
         { op: 'set', path: ['codex', 'command'], value: value.codex.command },
         { op: 'set', path: ['codex', 'args'], value: value.codex.args ?? [] },
         { op: 'set', path: ['codex', 'cwd'], value: value.codex.cwd },
+        { op: 'set', path: ['codex', 'stallTimeoutMs'], value: value.codex.stallTimeoutMs ?? 120000 },
         { op: 'set', path: ['codex', 'homeDir'], value: value.codex.homeDir ?? '' },
         { op: 'set', path: ['codex', 'contextWindows'], value: value.codex.contextWindows ?? {} },
         { op: 'set', path: ['codex', 'update'], value: value.codex.update },

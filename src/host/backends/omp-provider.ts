@@ -70,6 +70,7 @@ export interface OmpBackendProviderOptions {
   cwd: string
   env?: NodeJS.ProcessEnv
   startTimeoutMs?: number
+  stallTimeoutMs?: number
   spawn?: OmpRpcClientOptions['spawn']
   onStderr?: (line: string) => void
   resolvePermission?: (request: BackendPermissionRequest) => Promise<BackendPermissionDecision>
@@ -130,11 +131,17 @@ export class OmpBackendProvider implements BackendProvider {
       cwd,
       env: this.options.env,
       startTimeoutMs: this.options.startTimeoutMs,
+      stallTimeoutMs: this.options.stallTimeoutMs,
       spawn: this.options.spawn,
       onStderr: this.options.onStderr,
       ...(this.hostToolExecutor === undefined ? {} : { hostToolExecutor: this.hostToolExecutor }),
     })
-    await client.start()
+    try {
+      await client.start()
+    } catch (error) {
+      await client.close().catch(() => undefined)
+      throw error
+    }
     // 临时会话（模型列表 / 辅助请求）不带宿主工具：辅助请求只做摘要，不该调工具。
     if (!ephemeral && this.hostTools.length > 0) await client.setHostTools(this.hostTools).catch(() => undefined)
     return client

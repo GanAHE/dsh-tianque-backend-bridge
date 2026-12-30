@@ -322,3 +322,15 @@ test('cumulative OMP contextUsage is clamped to the last request slice pressure'
   assert.ok(context.usage.percent < 100)
   await provider.dispose()
 })
+
+test('OMP skips aborted prompts and fails bounded silent turns', async t => {
+  const agent = createStubOmp({ promptDelayMs: 100 })
+  const omp = new OmpBackendProvider({ command: 'stub-omp', cwd: process.cwd(), spawn: agent.spawn, stallTimeoutMs: 20 })
+  t.after(() => omp.dispose())
+  await omp.createSession({ cwd: process.cwd() })
+  const run = async signal => { for await (const _ of omp.prompt({ text: 'hi', signal })) {} }
+  await assert.rejects(run(AbortSignal.abort()), { name: 'AbortError' })
+  assert.equal(agent.state.prompts, 0)
+  await assert.rejects(run(new AbortController().signal), /没有响应/)
+  assert.equal(agent.state.prompts, 1)
+})
