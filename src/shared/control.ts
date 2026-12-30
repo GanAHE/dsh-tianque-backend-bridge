@@ -85,6 +85,8 @@ export interface ControlProbeResult {
   error?: string
   /** 耗时毫秒，便于判断是慢还是挂。 */
   elapsedMs: number
+  /** 握手摘要（协议版本 / MCP / 认证方式）；仅握手自检时提供。 */
+  detail?: string
 }
 
 
@@ -284,6 +286,8 @@ export interface ControlRequest {
   action: ControlAction
   args?: {
     backend?: string
+    /** 「测试连接」时的 UI 草稿（未保存的后端配置），仅用于这一次自检。 */
+    draft?: unknown
     delete?: ControlDeleteRequest
     prebind?: ControlPrebindArgs
     ompConfig?: ControlOmpConfigArgs

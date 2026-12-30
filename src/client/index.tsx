@@ -1728,7 +1728,8 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
     setProbing(true)
     setProbeResult(undefined)
     try {
-      setProbeResult(await control.request<ControlProbeResult>('probe', { backend }, 30_000))
+      // 带上表单里尚未保存的草稿：否则改了字段直接点测试，测的还是已保存的旧配置。
+      setProbeResult(await control.request<ControlProbeResult>('probe', { backend, draft: settings[backend] }, 30_000))
     } catch (error) {
       setProbeResult({ backend, ok: false, models: 0, elapsedMs: 0, error: error instanceof Error ? error.message : String(error) })
     } finally {
@@ -1856,8 +1857,8 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
             </span>
           ) : probeResult.ok ? (
             <span role="status" style={{ fontSize: 12, color: '#16a34a' }}>
-              连接正常 · 发现 {probeResult.models} 个模型 · {probeResult.elapsedMs} ms
-              {probeResult.models === 0 ? '（后端未公布模型，请检查登录或配置）' : ''}
+              连接正常 · {probeResult.detail ?? `发现 ${probeResult.models} 个模型`} · {probeResult.elapsedMs} ms
+              {probeResult.detail === undefined && probeResult.models === 0 ? '（后端未公布模型，请检查登录或配置）' : ''}
             </span>
           ) : (
             <span role="alert" style={{ fontSize: 12, color: '#e5484d' }}>连接失败：{probeResult.error ?? '未知原因'}</span>
@@ -1906,6 +1907,7 @@ export function ConfigSection({ panel, control, services }: {
   const [confirm, setConfirm] = useState<ConfirmState>()
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [conflicts, setConflicts] = useState<string[]>([])
+  const [enabledBlockers, setEnabledBlockers] = useState<Array<{ id: string; blockers: string[] }>>([])
   const [exporting, setExporting] = useState(false)
   const [detection, setDetection] = useState<Record<string, ControlBackendDetection>>({})
   const [stats, setStats] = useState<{ sessions?: number; groups?: number; version?: string; updateAvailable?: boolean }>({})
@@ -1953,6 +1955,24 @@ export function ConfigSection({ panel, control, services }: {
       .catch(() => undefined)
     return () => { active = false }
   }, [control])
+
+  // 已启用后端的已知阻塞项（命令不可 spawn / 配置缺 catalog 等）在总览置顶提示，
+  // 避免「启用后第一轮才发现不能用」。
+  useEffect(() => {
+    let active = true
+    // settings 每次按键都变：防抖，避免每敲一个字就跑一遍 detect（每个后端都要 spawn --version）。
+    const timer = setTimeout(() => {
+      void control.request<ControlDetectResult>('detect', undefined, 30_000)
+        .then(result => {
+          if (!active || settings === undefined) return
+          setEnabledBlockers(result.backends
+            .filter(backend => settings[backend.id as 'omp' | 'opencode' | 'codex']?.enabled === true && backend.blockers.length > 0)
+            .map(backend => ({ id: backend.id, blockers: backend.blockers })))
+        })
+        .catch(() => undefined)
+    }, 600)
+    return () => { active = false; clearTimeout(timer) }
+  }, [control, settings])
 
   const update = (patch: Partial<BridgeSettings>): void => {
     setMessage('')
@@ -2085,6 +2105,12 @@ export function ConfigSection({ panel, control, services }: {
           </div>
         </div>
       </section>
+
+      {enabledBlockers.length === 0 ? null : (
+        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
+          已启用后端存在阻塞项：{enabledBlockers.map(entry => `${BACKEND_LABELS[entry.id as BackendId]}（${entry.blockers.join('；')}）`).join('；')}。请先处理后再使用，否则对话会失败。
+        </div>
+      )}
 
       {conflicts.length === 0 ? null : (
         <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>

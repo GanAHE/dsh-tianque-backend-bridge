@@ -10,6 +10,7 @@ import { BackendRegistry, BackendSessionStore } from './host/backend/registry.js
 import { decideBackend, hasCommittedTurn } from './host/backend/guard.js'
 import { bridgeNotice } from './host/backend/notice.js'
 import type { BackendId } from './shared/routes.js'
+import type { BackendProvider } from './host/backend/types.js'
 import { BACKEND_LABELS, backendOfProvider, designRouteOf, LEGACY_ALIASES } from './shared/routes.js'
 import { ControlService } from './host/control.js'
 import { OmpConfigService } from './host/omp-config.js'
@@ -286,6 +287,90 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     ctx.logger.warn(`[tianque-backend-bridge] cli-* 路由已被其他插件接管，旧会话迁移入口未注册：${conflicts.join(', ')}`)
   }
 
+  /**
+   * 自检可以带上 UI 里尚未保存的草稿配置：只对这一次 provider 构造生效，不写回持久配置。
+   * 「测试连接」若只读已保存配置，用户改了字段还没点保存时会看到上一个（常是坏的）配置的报错。
+   */
+  const settingsWithDraft = (id: BackendId, draft: unknown): ReturnType<typeof current> => {
+    const base = current()
+    if (draft === null || typeof draft !== 'object' || Array.isArray(draft)) return base
+    const baseEntry = (base as unknown as Record<string, unknown>)[id]
+    if (baseEntry === null || typeof baseEntry !== 'object' || Array.isArray(baseEntry)) return base
+    const merged: Record<string, unknown> = { ...(baseEntry as Record<string, unknown>) }
+    for (const [key, value] of Object.entries(draft as Record<string, unknown>)) {
+      if (value !== undefined && value !== null) merged[key] = value
+    }
+    return { ...base, [id]: merged } as ReturnType<typeof current>
+  }
+
+  /** 按当前配置构造 provider；路由注册与「测试连接」共用，后者不要求后端已启用。 */
+  const makeProvider = (id: BackendId, draft?: unknown): BackendProvider => {
+    const view = draft === undefined ? current() : settingsWithDraft(id, draft)
+    if (id === 'omp') {
+      const options = view.omp
+      return new OmpBackendProvider({
+        command: options.command,
+        cwd: options.cwd,
+        overlayPath: options.overlayPath === '' ? undefined : options.overlayPath,
+        onStderr: line => {
+          recordEvent('omp', line)
+          ctx.logger.warn(`[omp] ${line}`)
+        },
+      })
+    }
+    if (id === 'opencode' && Acp !== undefined) {
+      const options = view.opencode
+      let discovered: Record<string, number> | undefined
+      return new Acp({
+        id: 'opencode',
+        command: resolveOpenCodeCommand(options.command),
+        cwd: options.cwd,
+        onStderr: line => {
+          recordEvent('opencode', line)
+          ctx.logger.warn(`[opencode] ${line}`)
+        },
+        contextWindow: model => {
+          const explicit = options.contextWindows?.[model]
+          if (explicit !== undefined) return explicit
+          discovered ??= readOpenCodeContextWindows()
+          return discovered[model]
+        },
+      })
+    }
+    if (id === 'codex' && Acp !== undefined) {
+      const options = view.codex
+      return new Acp({
+        id: 'codex',
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        contextWindow: model => options.contextWindows?.[model],
+        configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
+        planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },
+        protocol: 'v2',
+        sandboxModes: {
+          'read-only': 'read-only',
+          'workspace-write': 'workspace-write',
+          'danger-full-access': 'agent-full-access',
+        },
+        onStderr: line => {
+          recordEvent('codex', line)
+          ctx.logger.warn(`[codex] ${line}`)
+        },
+      })
+    }
+    const spec = LEGACY_AGENT_COMMANDS[id as Exclude<BackendId, 'dsh' | 'omp' | 'opencode' | 'codex'>]
+    if (spec === undefined || Acp === undefined) throw new Error(`backend provider is not registered: ${id}`)
+    return new Acp({
+      id,
+      command: spec.command,
+      args: spec.args,
+      cwd: view.opencode.cwd,
+      noModelDiscovery: true,
+      onStderr: line => ctx.logger.warn(`[${id}] ${line}`),
+    })
+  }
+
   if (current().omp.enabled) {
     registry.register({
       id: 'omp',
@@ -304,18 +389,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
           mtimeOf(options.overlayPath),
         ])
       },
-      create: () => {
-        const options = current().omp
-        return new OmpBackendProvider({
-          command: options.command,
-          cwd: options.cwd,
-          overlayPath: options.overlayPath === '' ? undefined : options.overlayPath,
-          onStderr: line => {
-            recordEvent('omp', line)
-            ctx.logger.warn(`[omp] ${line}`)
-          },
-        })
-      },
+      create: () => makeProvider('omp'),
     })
     routes.push('tianque-omp')
     if (aliasesFree) routes.push('cli-omp')
@@ -328,25 +402,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         const options = current().opencode
         return JSON.stringify([resolveOpenCodeCommand(options.command), options.cwd])
       },
-      create: () => {
-        const options = current().opencode
-        let discovered: Record<string, number> | undefined
-        return new Acp({
-          id: 'opencode',
-          command: resolveOpenCodeCommand(options.command),
-          cwd: options.cwd,
-          onStderr: line => {
-            recordEvent('opencode', line)
-            ctx.logger.warn(`[opencode] ${line}`)
-          },
-          contextWindow: model => {
-            const explicit = options.contextWindows?.[model]
-            if (explicit !== undefined) return explicit
-            discovered ??= readOpenCodeContextWindows()
-            return discovered[model]
-          },
-        })
-      },
+      create: () => makeProvider('opencode'),
     })
     routes.push('tianque-opencode')
     if (aliasesFree) routes.push('cli-opencode')
@@ -361,33 +417,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         const options = current().codex
         return JSON.stringify([options.command, options.args, options.cwd])
       },
-      create: () => {
-        const options = current().codex
-        return new Acp({
-          id: 'codex',
-          command: options.command,
-          args: options.args,
-          cwd: options.cwd,
-          contextWindow: model => options.contextWindows?.[model],
-          configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
-          // 实测 codex-acp 2.16.1：Plan 在 collaboration_mode（default/plan），
-          // mode 是权限沙箱（read-only/workspace-write/agent/agent-full-access），
-          // 不能拿 Plan 去改用户的权限范围。
-          planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },
-          // Codex 支持 v2：能收到 terminal / subagent 更新；失败自动回退 v1。
-          protocol: 'v2',
-          // DSH 权限预设 → Codex 权限沙箱：只读预设必须真的只读，完全访问才给 full。
-          sandboxModes: {
-            'read-only': 'read-only',
-            'workspace-write': 'workspace-write',
-            'danger-full-access': 'agent-full-access',
-          },
-          onStderr: line => {
-            recordEvent('codex', line)
-            ctx.logger.warn(`[codex] ${line}`)
-          },
-        })
-      },
+      create: () => makeProvider('codex'),
     })
     routes.push('tianque-codex')
     if (aliasesFree) routes.push('cli-codex')
@@ -399,14 +429,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       registry.register({
         id: backend,
         cacheKey: () => JSON.stringify([spec.command, ...spec.args]),
-        create: () => new Acp({
-          id: backend,
-          command: spec.command,
-          args: spec.args,
-          cwd: current().opencode.cwd,
-          noModelDiscovery: true,
-          onStderr: line => ctx.logger.warn(`[${id}] ${line}`),
-        }),
+        create: () => makeProvider(backend),
       })
       // 设计标识与迁移别名共用同一 backend；backend key 永远不带 cli- 前缀（P1-9）。
       routes.push(`tianque-${id}`)
@@ -421,7 +444,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     const dispose = ctx.llm.registerAdapter(routes, adapter)
     return () => {
       dispose()
-      void adapter.dispose()
+      void adapter.dispose().catch(() => undefined)
     }
   }, 'tianque-backend-bridge adapters')
 
@@ -523,17 +546,29 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
     }),
     // 连接自检：真的拉起一次后端读模型目录。Codex 未登录 / npx 拉包失败时，
     // 用户在这里就能看到原因，而不是发一条消息才发现后端不可用。
-    probe: async backend => {
+    probe: async (backend, draft) => {
       const started = Date.now()
       let provider: ReturnType<typeof registry.create> | undefined
+      const draftHome = draft !== null && typeof draft === 'object' && typeof (draft as { homeDir?: unknown }).homeDir === 'string'
+        ? (draft as { homeDir: string }).homeDir
+        : undefined
       try {
-        provider = registry.create(backend)
-        const models = await Promise.race([
-          provider.listModels(),
+        provider = makeProvider(backend, draft)
+        // 自检只做握手（initialize），不建会话、不发 prompt——避免在用户的
+        // Codex/OMP 会话列表里留下测试会话。握手与模型目录一样限 20 秒：
+        // ACP 的 startTimeoutMs 默认 120 秒，不包一层的话客户端早已超时（30 秒）。
+        const withinProbeTimeout = <T>(work: Promise<T>): Promise<T> => Promise.race([
+          work,
           new Promise<never>((_, reject) => {
             setTimeout(() => reject(new Error('连接自检超时（20 秒）')), 20_000).unref()
           }),
         ])
+        const handshake = typeof provider.probeConnection === 'function' ? await withinProbeTimeout(provider.probeConnection()) : undefined
+        if (handshake !== undefined) {
+          recordEvent('probe', `backend=${backend} handshake ok protocol=${handshake.protocol}`)
+          return { backend, ok: true, models: 0, detail: handshake.detail, elapsedMs: Date.now() - started }
+        }
+        const models = await withinProbeTimeout(provider.listModels())
         recordEvent('probe', `backend=${backend} ok models=${models.length}`)
         return { backend, ok: true, models: models.length, elapsedMs: Date.now() - started }
       } catch (error) {
@@ -544,7 +579,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         if (backend === 'codex') {
           // Codex 的 Internal error 常常来自本机配置（自定义上游 / 缺失 catalog），
           // 把配置摘要附在失败原因里，用户不用翻 config.toml 就能定位。
-          const summary = readCodexConfigSummary(current().codex.homeDir || join(homedir(), '.codex'))
+          const summary = readCodexConfigSummary(draftHome || current().codex.homeDir || join(homedir(), '.codex'))
           if (summary !== undefined) message = `${message}（Codex 配置：${formatCodexConfigSummary(summary)}）`
         }
         recordEvent('probe', `backend=${backend} failed: ${message}`)

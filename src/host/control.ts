@@ -61,7 +61,8 @@ export interface ControlServiceOptions {
   /** 导出诊断包（用户问题定位）。 */
   diagnostics: () => Promise<ControlDiagnosticsResult>
   /** 连接自检：拉起后端读一次模型目录（不写会话、不改配置）。 */
-  probe?: (backend: BackendId) => Promise<ControlProbeResult>
+  /** 传草稿配置时用它构造临时 provider（尚未保存的 UI 修改也能自检）。 */
+  probe?: (backend: BackendId, draft?: unknown) => Promise<ControlProbeResult>
   /** 本机安装自动识别（只读扫描，不拉起后端会话）。 */
   detect?: () => Promise<ControlDetectResult>
   /** OMP 配置读写（列表 / 写入 / 重置）。 */
@@ -257,7 +258,7 @@ export class ControlService {
         const backend = request.args?.backend
         if (backend === undefined) throw new Error('probe 需要 backend 参数')
         if (this.options.probe === undefined) throw new Error('当前宿主不支持连接自检')
-        return { id: request.id, ok: true, data: await this.options.probe(backend as BackendId) }
+        return { id: request.id, ok: true, data: await this.options.probe(backend as BackendId, request.args?.draft) }
       }
       case 'conflicts':
         // 轻量探测：只回报路由冲突，不触发任何版本探测。
