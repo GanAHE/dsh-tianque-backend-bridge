@@ -223,7 +223,28 @@ export class OmpBackendProvider implements BackendProvider {
     await this.dispose()
     const client = await this.open(options.cwd)
     this.client = client
-    await client.request('switch_session', { sessionPath: this.resolveSessionPath(options.backendSessionId) })
+    const sessionPath = this.resolveSessionPath(options.backendSessionId)
+    // 会话里保存的模型可能已经从 models.yml 改名/删除（实测改名后 switch_session 报
+    // 「Could not restore model <旧名>」）。OMP 的 switch_session 支持带 provider+modelId
+    // 覆盖保存的模型，所以恢复时把 DSH 当前选择的模型一起带过去。
+    // 选择器不在目录里（如 provider 改名）时退回不带覆盖的 switch，沿用 setModel 的
+    // healModelSelector 路径去修。
+    let switched = false
+    const slash = options.model === undefined ? -1 : options.model.indexOf('/')
+    if (slash > 0) {
+      try {
+        await client.request('switch_session', {
+          sessionPath,
+          provider: options.model!.slice(0, slash),
+          modelId: options.model!.slice(slash + 1),
+        })
+        switched = true
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/model not found/i.test(message)) throw error
+      }
+    }
+    if (!switched) await client.request('switch_session', { sessionPath })
     const state = await client.request('get_state') as {
       sessionId?: string
       sessionFile?: string

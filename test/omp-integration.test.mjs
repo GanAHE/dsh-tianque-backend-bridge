@@ -15,10 +15,12 @@ function createStubOmp ({
   initialModel,
   /** 与真实 omp 一致：set_model 只接受目录里的 provider/id，其余回 Model not found。 */
   rejectUnknownModel = false,
+  /** 会话里保存的模型（可能已从 models.yml 改名/删除，switch_session 不带覆盖时会恢复失败）。 */
+  savedModel,
   /** get_state.contextUsage.tokens：实测 OMP 回报累计处理量，可能远超窗口。 */
   contextTokens,
 } = {}) {
-  const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0, inputCum: 0 }
+  const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, savedModel: savedModel ?? initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0, inputCum: 0 }
 
   const send = write => message => write(`${JSON.stringify(message)}\n`)
 
@@ -64,8 +66,17 @@ function createStubOmp ({
         return respond({ agentInvoked: true })
       }
       case 'abort':
-      case 'switch_session':
         return respond({})
+      case 'switch_session': {
+        if (typeof frame.provider === 'string' && typeof frame.modelId === 'string') {
+          state.model = `${frame.provider}/${frame.modelId}`
+          return respond({})
+        }
+        // 真实 omp：不带 provider/modelId 时按会话里保存的模型恢复，模型已不在目录就失败。
+        if (!models.some(model => `${model.provider}/${model.id}` === state.savedModel)) return fail(`Could not restore model ${state.savedModel}`)
+        state.model = state.savedModel
+        return respond({})
+      }
       default:
         return fail(`unknown command ${frame.type}`)
     }
@@ -150,9 +161,20 @@ test('resumeSession delivers the requested model onto the resumed backend sessio
   const agent = createStubOmp({ initialModel: 'laptop/qwen' })
   const omp = provider(agent)
   const session = await omp.resumeSession({ cwd: process.cwd(), backendSessionId: 'omp_stub', model: 'desktop/sonnet-x' })
-  assert.equal(agent.state.setModelCalls, 1)
   assert.equal(agent.state.model, 'desktop/sonnet-x')
   assert.equal(session.model, 'desktop/sonnet-x')
+  await omp.dispose()
+})
+
+test('resumeSession overrides a saved model that is no longer in models.yml', async () => {
+  // 回归：models.yml 改名后，旧的 aiFramware/<old> 保存模型让 switch_session 报
+  // 「Could not restore model <旧名>」，换模型也救不回来。resume 要把 DSH 当前选的
+  // 模型带进 switch_session（provider+modelId）覆盖保存值。
+  const agent = createStubOmp({ initialModel: 'AIFramware/gone-old-model', savedModel: 'AIFramware/gone-old-model' })
+  const omp = provider(agent)
+  const session = await omp.resumeSession({ cwd: process.cwd(), backendSessionId: 'omp_stub', model: 'laptop/qwen' })
+  assert.equal(agent.state.model, 'laptop/qwen')
+  assert.equal(session.model, 'laptop/qwen')
   await omp.dispose()
 })
 
