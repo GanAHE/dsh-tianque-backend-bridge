@@ -178,6 +178,26 @@ const diskFiles = {
   },
 }
 
+/** PATH 里找不到 npx/npm 时的兜底：node 自带的 npm cli 脚本（无需 shell 即可 spawn）。 */
+function npmCliFallback(command: string, args: string[], env: NodeJS.ProcessEnv): WindowsCommand | undefined {
+  const base = win32.basename(command).toLowerCase()
+  if (base !== 'npx' && base !== 'npm') return undefined
+  const appData = envValue(env, 'APPDATA')
+  const programFiles = envValue(env, 'ProgramFiles')
+  const candidates = [
+    win32.join(win32.dirname(process.execPath), 'node_modules', 'npm', 'bin', `${base}-cli.js`),
+    ...(appData === undefined ? [] : [win32.join(appData, 'npm', 'node_modules', 'npm', 'bin', `${base}-cli.js`)]),
+    ...(programFiles === undefined ? [] : [win32.join(programFiles, 'nodejs', 'node_modules', 'npm', 'bin', `${base}-cli.js`)]),
+  ]
+  const cli = candidates.find(candidate => diskFiles.isFile(candidate))
+  if (cli === undefined) return undefined
+  const node = win32.extname(process.execPath).toLowerCase() === '.exe'
+    ? process.execPath
+    : locate('node', { path: env.PATH, pathExt: env.PATHEXT, env, files: diskFiles })
+  if (node === undefined) return undefined
+  return { command: node, args: [cli, ...args] }
+}
+
 export function resolveWindowsCommand(
   command: string,
   args: string[],
@@ -185,5 +205,10 @@ export function resolveWindowsCommand(
   platform: NodeJS.Platform = process.platform,
 ): WindowsCommand {
   if (platform !== 'win32') return { command, args }
-  return resolve(command, args, { path: env.PATH, pathExt: env.PATHEXT, env, files: diskFiles })
+  const resolved = resolve(command, args, { path: env.PATH, pathExt: env.PATHEXT, env, files: diskFiles })
+  if (resolved.command === command) {
+    const fallback = npmCliFallback(command, args, env)
+    if (fallback !== undefined) return fallback
+  }
+  return resolved
 }

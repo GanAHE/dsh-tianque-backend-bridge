@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { detectBackends } from '../lib/types/host/detect.js'
+import { resolveWindowsCommand } from '../lib/types/host/windows-command.js'
 
 const probeWith = versions => async command => {
   const version = versions[command]
@@ -24,7 +25,10 @@ test('detect distinguishes Codex desktop, CLI and both, and reports login/config
     assert.equal(codex.version, '0.179.0')
     assert.equal(codex.usable, false)
     assert.ok(codex.blockers.some(blocker => blocker.includes('未登录')))
-    assert.equal(codex.suggested.command, 'npx')
+    // Windows 下必须展开成可直接 spawn 的 .exe；裸 npx 会让宿主 ENOENT 崩溃。
+    const expected = resolveWindowsCommand('npx', ['-y', '@agentclientprotocol/codex-acp@2.16.1'])
+    assert.equal(codex.suggested.command, expected.command)
+    assert.deepEqual(codex.suggested.args, expected.args)
     assert.equal(codex.suggested.homeDir, home)
 
     await writeFile(join(home, 'auth.json'), '{}')

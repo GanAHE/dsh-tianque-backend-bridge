@@ -4,7 +4,17 @@ import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import type { BackendId } from '../shared/routes.js'
 import { parseVersionOutput } from './tooling.js'
+import { resolveWindowsCommand } from './windows-command.js'
 import { readCodexConfigSummary, type CodexConfigSummary } from './codex-config.js'
+
+/**
+ * Windows 下 DSH 用不带 shell 的 spawn 启动后端：裸 npx / bunx / *.cmd 会直接 ENOENT，
+ * 并以未捕获异常打断整个 Harness。这里提前展开成真实 .exe 与脚本参数再写入配置。
+ */
+function suggestedCommand(command: string, args: string[] = []): { command: string; args?: string[] } {
+  const resolved = resolveWindowsCommand(command, args)
+  return { command: resolved.command, ...(resolved.args.length === 0 ? {} : { args: resolved.args }) }
+}
 
 /** 一个后端的本机安装识别结果：装没装、是桌面还是 CLI、能不能直接用。 */
 export interface BackendDetection {
@@ -146,7 +156,7 @@ export async function detectBackends(options: DetectOptions = {}): Promise<Detec
     ...(ompProbe.version !== undefined ? { version: ompProbe.version } : {}),
     usable: ompInstalled,
     blockers: ompInstalled ? [] : ['未找到 omp 可执行文件（PATH 与 npm 全局均未识别）'],
-    ...(ompInstalled ? { suggested: { command: ompProbe.path ?? ompShim ?? ompCommand } } : {}),
+    ...(ompInstalled ? { suggested: suggestedCommand(ompProbe.path ?? ompShim ?? ompCommand) } : {}),
   })
 
   const ocCommand = resolveOpenCodeCommand(options.opencodeCommand ?? 'opencode')
@@ -161,7 +171,7 @@ export async function detectBackends(options: DetectOptions = {}): Promise<Detec
     ...(ocProbe.version !== undefined ? { version: ocProbe.version } : {}),
     usable: ocInstalled,
     blockers: ocInstalled ? [] : ['未找到 opencode 可执行文件'],
-    ...(ocInstalled ? { suggested: { command: ocCommand } } : {}),
+    ...(ocInstalled ? { suggested: suggestedCommand(ocCommand) } : {}),
   })
 
   // Codex：CLI 与桌面分别识别；两者共用 ~/.codex 登录与 config.toml。
@@ -190,7 +200,7 @@ export async function detectBackends(options: DetectOptions = {}): Promise<Detec
     usable: (hasCli || hasDesktop) && blockers.length === 0,
     blockers,
     // 适配器自带 codex core，桌面/CLI 任一安装 + 登录即可用；默认走已验证的 codex-acp。
-    ...((hasCli || hasDesktop) ? { suggested: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp@2.16.1'], homeDir: codexHome } } : {}),
+    ...((hasCli || hasDesktop) ? { suggested: { ...suggestedCommand('npx', ['-y', '@agentclientprotocol/codex-acp@2.16.1']), homeDir: codexHome } } : {}),
   })
 
   return { scannedAt: new Date().toISOString(), backends }

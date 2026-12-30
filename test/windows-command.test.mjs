@@ -77,3 +77,25 @@ test('resolves a node shim beside the shim directory', { skip }, async () => {
     await f.dispose()
   }
 })
+
+test('bare npx falls back to node plus npm cli when PATH has no shim', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-npx-fallback-'))
+  try {
+    const appData = join(dir, 'AppData', 'Roaming')
+    const cliDir = join(appData, 'npm', 'node_modules', 'npm', 'bin')
+    mkdirSync(cliDir, { recursive: true })
+    writeFileSync(join(cliDir, 'npx-cli.js'), '// cli')
+    const nodeDir = join(dir, 'node')
+    mkdirSync(nodeDir, { recursive: true })
+    writeFileSync(join(nodeDir, 'node.exe'), '')
+    const resolved = resolveWindowsCommand('npx', ['-y', 'pkg'], { PATH: nodeDir, APPDATA: appData }, 'win32')
+    assert.ok(resolved.command.endsWith('node.exe'), resolved.command)
+    assert.ok(resolved.args[0].endsWith('npx-cli.js'), resolved.args[0])
+    assert.deepEqual(resolved.args.slice(1), ['-y', 'pkg'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
