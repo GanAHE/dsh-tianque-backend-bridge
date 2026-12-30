@@ -181,6 +181,34 @@ test('Codex catalog uses session_meta.id for forked rollouts, not the filename s
   }
 })
 
+test('Codex deletes all rollouts of a thread, preserving a different thread with a matching suffix', async t => {
+  const { root, file } = await makeCodexFixture()
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const other = file.replace('10-48-23', '12-48-23')
+  const fork = file.replace(CODEX_ID, CODEX_ID + '_' + SESSION_ID)
+  for (const [path, id] of [[other, SESSION_ID], [fork, CODEX_ID]]) {
+    await writeFile(path, JSON.stringify({ type: 'session_meta', payload: { id, cwd: root } }))
+  }
+  const catalog = new BackendSessionCatalog(new BackendSessionStore(join(root, 'sessions.json')), { codexHomeDir: root })
+  assert.equal((await catalog.deleteBackendSession('codex', CODEX_ID)).backendDeleted, true)
+  assert.equal(await findCodexSessionFile(root, CODEX_ID), undefined)
+  assert.equal(await findCodexSessionFile(root, SESSION_ID), other)
+})
+
+for (const backend of ['codex', 'opencode', 'omp']) {
+  test(backend + ' delete retains the binding when backend record is missing', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-delete-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const store = new BackendSessionStore(join(root, 'sessions.json'))
+    await store.prebind({ backend, backendSessionId: SESSION_ID, dshSessionId: 's', cwd: root, model: 'm', planMode: false })
+    const catalog = new BackendSessionCatalog(store, { codexHomeDir: root, opencodeDataDir: root, ompSessionsDir: root })
+    const result = await catalog.deleteBackendSession(backend, SESSION_ID)
+    assert.equal(result.backendDeleted, false)
+    assert.equal(result.bindingDeleted, false)
+    assert.ok(store.get('s'))
+  })
+}
+
 test('OpenCode v2 supports listing, history, busy guard and deleting one session', async t => {
   const { DatabaseSync } = await import('node:sqlite')
   const { readOpenCodeHistory } = await import('../lib/types/host/history.js')

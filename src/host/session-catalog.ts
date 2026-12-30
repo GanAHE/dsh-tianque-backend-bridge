@@ -1,4 +1,5 @@
-import { open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import type { ControlDeleteResult, ControlSessionEntry, ControlSessionList } from '../shared/control.js'
@@ -450,10 +451,15 @@ export class BackendSessionCatalog {
       }
     } else if (backend === 'codex') {
       const root = this.options.codexHomeDir ?? defaultCodexHomeDir()
-      const file = await findCodexSessionFile(root, backendSessionId)
-      if (file !== undefined) {
-        await unlink(file).then(() => { backendDeleted = true }).catch(() => undefined)
+      const matches = (await codexRollouts(root)).filter(row => row.id === backendSessionId)
+      for (const { file, head } of matches) {
+        // 无法确认归属时保留文件，不凭 fork 后缀删除。
+        if (!head.id || await readCodexRolloutSessionId(file) !== backendSessionId) {
+          throw new Error('无法确认 Codex 会话归属，已停止删除')
+        }
       }
+      for (const { file } of matches) await unlink(file)
+      backendDeleted = matches.length > 0
       // 索引里残留的行会让会话列表继续显示已删会话，一并清掉。
       const indexPath = join(root, 'session_index.jsonl')
       try {
@@ -466,9 +472,19 @@ export class BackendSessionCatalog {
             return true
           }
         })
-        await writeFile(indexPath, kept.length === 0 ? '' : `${kept.join('\n')}\n`, 'utf8')
-      } catch {
-        // 索引不存在或不可写：rollout 已删即可。
+        if (kept.length < text.split(/\r?\n/).filter(line => line.trim()).length) {
+          const temporary = indexPath + '.' + randomUUID() + '.tmp'
+          try {
+            await writeFile(temporary, kept.length === 0 ? '' : kept.join('\n') + '\n', 'utf8')
+            if (await readFile(indexPath, 'utf8') !== text) throw new Error('Codex 索引正在更新，请刷新后重试')
+            await rename(temporary, indexPath)
+            backendDeleted = true
+          } finally {
+            await unlink(temporary).catch(() => undefined)
+          }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
     } else if (backend === 'opencode') {
       const dbPath = join(this.options.opencodeDataDir ?? defaultOpenCodeDataDir(), 'opencode.db')
@@ -505,8 +521,8 @@ export class BackendSessionCatalog {
         note = `OpenCode 数据库不可用：${error instanceof Error ? error.message : String(error)}`
       }
     }
-    const binding = this.boundDshSession(backend, backendSessionId)
-    if (binding !== undefined) await this.store.remove(binding).catch(() => undefined)
+    const binding = backendDeleted ? this.boundDshSession(backend, backendSessionId) : undefined
+    if (binding !== undefined) await this.store.remove(binding)
     return { backendDeleted, bindingDeleted: binding !== undefined, dshDeleted: false, ...(note === undefined ? {} : { note }) }
   }
 }

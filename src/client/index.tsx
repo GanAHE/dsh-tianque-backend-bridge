@@ -1310,7 +1310,7 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
       detail: (
         <span>
           将删除会话「{entry.title === '' ? entry.backendSessionId : entry.title}」的后端记录与全部消息历史
-          {entry.dshSessionId === undefined ? '。' : '，并把对应的 DSH 会话一并删除（含消息历史）。'}
+          {entry.dshSessionId === undefined ? '。' : '，后端删除成功后将归档对应的 DSH 会话。'}
           此操作不可恢复。
         </span>
       ),
@@ -1327,12 +1327,19 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
               ...(entry.dshSessionId === undefined ? {} : { dshSessionId: entry.dshSessionId }),
             },
           }, 60_000)
-          if (entry.dshSessionId !== undefined) {
-            await uiWorkspace?.archiveSession(entry.dshSessionId, { stopActivity: true }).catch(() => undefined)
+          if (!result.backendDeleted) {
+            setError(result.note ?? '后端删除未完成，已保留绑定和 DSH 会话。')
+          } else if (entry.dshSessionId !== undefined && result.bindingDeleted) {
+            try {
+              if (!uiWorkspace) throw new Error('工作区不可用')
+              await uiWorkspace.archiveSession(entry.dshSessionId, { stopActivity: true })
+              setNotice('已删除后端会话，并归档对应的 DSH 会话。')
+            } catch (reason) {
+              setError('后端已删除，DSH 归档失败：' + String(reason))
+            }
+          } else {
+            setNotice('已删除后端会话。')
           }
-          setNotice(result.backendDeleted
-            ? (entry.dshSessionId === undefined ? '已删除后端会话。' : '已删除后端会话，并归档了对应的 DSH 会话。')
-            : `后端删除未完成${result.note === undefined ? '' : `：${result.note}`}`)
           await load()
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : String(reason))
