@@ -18,6 +18,7 @@ import type {
   ResumeBackendSessionOptions,
 } from '../backend/types.js'
 import { OmpRpcClient, type OmpRpcClientOptions } from './omp-rpc-client.js'
+import { OmpModelsService, defaultModelsPath } from '../omp-models.js'
 import { matchPermissionOption } from '../backend/permission-match.js'
 import { resolveWindowsCommand } from '../windows-command.js'
 
@@ -72,6 +73,8 @@ export interface OmpBackendProviderOptions {
   spawn?: OmpRpcClientOptions['spawn']
   onStderr?: (line: string) => void
   resolvePermission?: (request: BackendPermissionRequest) => Promise<BackendPermissionDecision>
+  /** models.yml 路径（测试注入）；默认 ~/.omp/agent/models.yml。 */
+  modelsPath?: () => string
 }
 
 export class OmpBackendProvider implements BackendProvider {
@@ -141,12 +144,43 @@ export class OmpBackendProvider implements BackendProvider {
     if (this.modelCache !== undefined && Date.now() - this.modelCache.at < 60_000) return this.modelCache.models
     const client = await this.open(this.options.cwd, true)
     try {
-      const models = await client.listModels()
+      const models = await this.withYmlThinking(await client.listModels())
       this.modelCache = { at: Date.now(), models }
       return models
     } finally {
       await client.close()
     }
+  }
+
+  /**
+   * OMP 的 get_available_models 对 reasoning:false 的模型不带 thinking，但 models.yml
+   * 里声明的 thinking.levels 就是 set_thinking_level 的合法集合。不补进目录的话，
+   * DSH 核心会认为该模型不支持任何档位，会话带 xhigh 等请求直接整轮失败。
+   */
+  private async withYmlThinking(models: BackendModel[]): Promise<BackendModel[]> {
+    let providers: Array<{ id: string; models: Array<{ id: string; thinking?: { levels?: string[]; defaultLevel?: string } }> }>
+    try {
+      const service = new OmpModelsService({ filePath: this.options.modelsPath ?? defaultModelsPath })
+      const result = await service.handle({ op: 'list' })
+      providers = result.providers ?? []
+    } catch {
+      return models
+    }
+    return models.map(model => {
+      if (model.reasoning !== undefined) return model
+      const yml = providers.find(provider => provider.id === model.provider)?.models.find(entry => entry.id === model.id.split('/').slice(1).join('/'))
+      const levels = yml?.thinking?.levels
+      if (levels === undefined || levels.length === 0) return model
+      const efforts = levels.map(level => ({ id: level, name: level }))
+      const defaultLevel = yml?.thinking?.defaultLevel
+      return {
+        ...model,
+        reasoning: {
+          efforts,
+          ...(defaultLevel !== undefined && efforts.some(effort => effort.id === defaultLevel) ? { defaultEffort: defaultLevel } : {}),
+        },
+      }
+    })
   }
 
   async createSession(options: CreateBackendSessionOptions): Promise<BackendSession> {

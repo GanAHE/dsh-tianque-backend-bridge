@@ -368,15 +368,32 @@ export class OmpRpcClient extends EventEmitter {
       const inputs = Array.isArray(model.input)
         ? model.input.filter((value): value is 'text' | 'image' => value === 'text' || value === 'image')
         : undefined
+      // models.yml 里 reasoning:false 但声明了 thinking.levels 的模型同样接受档位
+      // （levels 就是 set_thinking_level 的合法集合）。只按 reasoning 标志发布会让
+      // DSH 核心认为「不支持任何档位」，会话带着 xhigh 等请求直接 UNSUPPORTED_REASONING_EFFORT。
+      const thinking = model.thinking !== null && typeof model.thinking === 'object'
+        ? model.thinking as Record<string, unknown>
+        : undefined
+      const declared = [thinking?.levels, thinking?.efforts]
+        .find(Array.isArray) as string[] | undefined
+      const levels = declared?.filter((value): value is string => typeof value === 'string')
+      const defaultLevel = typeof thinking?.defaultLevel === 'string' ? thinking.defaultLevel : undefined
+      const efforts = levels !== undefined && levels.length > 0
+        ? levels.map(value => ({ id: value, name: value }))
+        : this.thinkingEfforts(model)
+      const reasoning = model.reasoning === true || (levels !== undefined && levels.length > 0)
+        ? {
+            efforts,
+            ...(defaultLevel !== undefined && efforts.some(effort => effort.id === defaultLevel) ? { defaultEffort: defaultLevel } : {}),
+          }
+        : undefined
       return {
         id: `${String(model.provider)}/${String(model.id)}`,
         name: String(model.name ?? model.id),
         provider: String(model.provider),
         contextWindow: typeof model.contextWindow === 'number' ? model.contextWindow : undefined,
         ...(inputs === undefined ? {} : { inputModalities: inputs }),
-        reasoning: model.reasoning === true
-          ? { efforts: this.thinkingEfforts(model) }
-          : undefined,
+        reasoning,
       }
     })
   }

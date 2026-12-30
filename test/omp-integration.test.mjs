@@ -238,3 +238,67 @@ test('promptOnce (compaction / title) falls back to the backend model when the s
   assert.ok(warnings.some(line => line.includes('auxiliary model gone-provider/missing-model rejected')))
   await omp.dispose()
 })
+
+test('models with reasoning:false but declared thinking.levels still publish efforts', async () => {
+  const agent = createStubOmp({
+    models: [{
+      provider: 'tianque-local-ai',
+      id: 'qwen4-35b-a3b-abliterated-df2-256k',
+      name: 'qwen4-35b',
+      contextWindow: 262144,
+      reasoning: false,
+      thinking: { mode: 'effort', levels: ['low', 'minimal', 'high', 'xhigh', 'medium'], defaultLevel: 'xhigh' },
+    }],
+  })
+  const provider = new OmpBackendProvider({ command: 'stub-omp', cwd: process.cwd(), spawn: agent.spawn })
+  const models = await provider.listModels()
+  assert.deepEqual(models[0].reasoning, {
+    efforts: ['low', 'minimal', 'high', 'xhigh', 'medium'].map(id => ({ id, name: id })),
+    defaultEffort: 'xhigh',
+  })
+  await provider.dispose()
+})
+
+test('non-reasoning models without thinking declaration publish no reasoning block', async () => {
+  const agent = createStubOmp({
+    models: [{ provider: 'laptop', id: 'plain', name: 'plain', contextWindow: 1000, reasoning: false }],
+  })
+  const provider = new OmpBackendProvider({ command: 'stub-omp', cwd: process.cwd(), spawn: agent.spawn })
+  const models = await provider.listModels()
+  assert.equal(models[0].reasoning, undefined)
+  await provider.dispose()
+})
+
+test('models.yml thinking.levels fill the catalog when OMP omits thinking', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'omp-yml-efforts-'))
+  const file = join(dir, 'models.yml')
+  await writeFile(file, [
+    'providers:',
+    '  tianque-local-ai:',
+    '    models:',
+    '      - id: qwen4-35b',
+    '        reasoning: false',
+    '        thinking:',
+    '          mode: effort',
+    '          levels: [low, medium, high, xhigh]',
+    '          defaultLevel: xhigh',
+    '',
+  ].join('\n'))
+  try {
+    const agent = createStubOmp({
+      models: [{ provider: 'tianque-local-ai', id: 'qwen4-35b', name: 'qwen4-35b', contextWindow: 262144, reasoning: false }],
+    })
+    const provider = new OmpBackendProvider({ command: 'stub-omp', cwd: process.cwd(), spawn: agent.spawn, modelsPath: () => file })
+    const models = await provider.listModels()
+    assert.deepEqual(models[0].reasoning, {
+      efforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id })),
+      defaultEffort: 'xhigh',
+    })
+    await provider.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
