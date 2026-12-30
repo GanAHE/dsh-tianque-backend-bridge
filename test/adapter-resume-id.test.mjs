@@ -79,6 +79,46 @@ const runStream = async adapter => {
   })) { /* drain */ }
 }
 
+test('codex resume passes the thread id, never the rollout file path', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-resume-id-'))
+  try {
+    const session = makeSession(dir)
+    const seen = { ids: [] }
+    const { adapter } = await harness(dir, session, makeProvider(seen), {
+      dshSessionId: 'session-1', backend: 'codex', backendSessionId: 'thread-id-1',
+      backendSessionFile: 'C:/Users/example/.codex/sessions/2026/12/22/rollout-x.jsonl',
+      cwd: dir, model: 'gpt-6.3-astra', planMode: false,
+    })
+    try { await runStream(adapter) } finally { await adapter.dispose() }
+    assert.deepEqual(seen.ids, ['thread-id-1'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stale forked Codex binding is healed from session_meta.id after Session not found', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-resume-id-'))
+  try {
+    const session = makeSession(dir)
+    const file = join(dir, 'rollout-2026-12-22T22-32-06-parent_01a29e2a-child.jsonl')
+    await writeFile(file, JSON.stringify({
+      type: 'session_meta',
+      payload: { id: 'real-thread-id', session_id: 'parent-thread-id', cwd: dir },
+    }) + '\n')
+    const seen = { ids: [] }
+    const provider = makeProvider(seen, { failFor: ['stale-fork-id'] })
+    const { adapter, store } = await harness(dir, session, provider, {
+      dshSessionId: 'session-1', backend: 'codex', backendSessionId: 'stale-fork-id',
+      backendSessionFile: file, cwd: dir, model: 'gpt-6.3-astra', planMode: false,
+    })
+    try { await runStream(adapter) } finally { await adapter.dispose() }
+    assert.deepEqual(seen.ids, ['stale-fork-id', 'real-thread-id'])
+    assert.equal(store.get('session-1').backendSessionId, 'real-thread-id')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 for (const resume of [false, true]) {
   test('adapter applies sandbox before every prompt including ' + (resume ? 'resume' : 'new') + ' and uses current signal', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-turn-'))
@@ -119,3 +159,18 @@ for (const resume of [false, true]) {
     assert.equal(signals.length, 20)
   })
 }
+
+test('resume failures dispose the provider before returning', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-failed-resume-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const provider = makeProvider({ ids: [] }, { failFor: ['missing'] })
+  let disposed = 0
+  provider.dispose = async () => { disposed++ }
+  const { adapter } = await harness(dir, makeSession(dir), provider, {
+    dshSessionId: 'session-1', backend: 'codex', backendSessionId: 'missing', cwd: dir, model: 'm', planMode: false,
+  })
+  adapter.registry.ensureModels = async () => []
+  await assert.rejects(runStream(adapter), /Session not found/)
+  assert.equal(disposed, 1)
+  await adapter.dispose()
+})

@@ -28,6 +28,7 @@ import { decideBackend, hasCommittedTurn, legacyReplayId } from './guard.js'
 import { bridgeNotice } from './notice.js'
 import { DshToolBridge, type ToolModelSelection } from '../tools/dsh-tool-bridge.js'
 import { healModelSelector, isKnownModelSelector } from './model-alias.js'
+import { readCodexRolloutSessionId } from '../session-catalog.js'
 import { createHash } from 'node:crypto'
 import { rootAgentsOf, rootOf, serviceOf, unwrapService } from '../service-access.js'
 
@@ -801,29 +802,42 @@ export class BackendAdapter extends LlmAdapter {
         return existing
       }
       // 未提交会话换后端（失败轮次重试）：回收旧 provider 重新建会话，不锁死（P2-14）。
-      this.providers.delete(dshSessionId)
-      await existing.dispose()
+      await this.dropProvider(dshSessionId)
     }
     // 后端归属已由 decideBackend 统一判定，这里只做解析与建连（P0-3）。
     const record = this.store.get(dshSessionId)
     const binding = record !== undefined && record.backend === backend ? record : undefined
     const provider = this.registry.create(backend)
-    const cwd = agent.session.header.cwd
-    if (cwd === undefined) throw new Error('agent session has no working directory')
-    const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined
-    if (binding === undefined && legacyId !== undefined) {
-      try {
-        const session = await provider.resumeSession({
-          cwd,
-          backendSessionId: legacyId,
-          model,
-          thinking,
-          planMode: false,
-          ...(mcpServers === undefined ? {} : { mcpServers }),
-        })
-        await this.store.putIfAbsent(dshSessionId, session, cwd)
-      } catch (error) {
-        debug(`legacy CCGUI session ${legacyId} could not be resumed: ${error instanceof Error ? error.message : String(error)}`)
+    try {
+      const cwd = agent.session.header.cwd
+      if (cwd === undefined) throw new Error('agent session has no working directory')
+      const legacyId = binding === undefined ? legacyReplayId(options.messages, options.provider, dshSessionId) : undefined
+      if (binding === undefined && legacyId !== undefined) {
+        try {
+          const session = await provider.resumeSession({
+            cwd,
+            backendSessionId: legacyId,
+            model,
+            thinking,
+            planMode: false,
+            ...(mcpServers === undefined ? {} : { mcpServers }),
+          })
+          await this.store.putIfAbsent(dshSessionId, session, cwd)
+        } catch (error) {
+          debug(`legacy CCGUI session ${legacyId} could not be resumed: ${error instanceof Error ? error.message : String(error)}`)
+          const session = await provider.createSession({
+            cwd,
+            model,
+            thinking,
+            planMode: false,
+            ...(mcpServers === undefined ? {} : { mcpServers }),
+          })
+          await this.store.putIfAbsent(dshSessionId, session, cwd)
+          this.legacyNotice.set(dshSessionId, LEGACY_RESET_NOTICE)
+          // 提示同时进消息流（UI 可见）与下一轮上下文，避免用户误以为旧历史还在（P2-15）。
+          agent.inject(bridgeNotice(LEGACY_RESET_NOTICE))
+        }
+      } else if (binding === undefined) {
         const session = await provider.createSession({
           cwd,
           model,
@@ -832,33 +846,46 @@ export class BackendAdapter extends LlmAdapter {
           ...(mcpServers === undefined ? {} : { mcpServers }),
         })
         await this.store.putIfAbsent(dshSessionId, session, cwd)
-        this.legacyNotice.set(dshSessionId, LEGACY_RESET_NOTICE)
-        // 提示同时进消息流（UI 可见）与下一轮上下文，避免用户误以为旧历史还在（P2-15）。
-        agent.inject(bridgeNotice(LEGACY_RESET_NOTICE))
+      } else {
+        // OMP 的 resume 按会话文件路径寻址；ACP（Codex / OpenCode）按 sessionId 寻址，
+        // 传文件路径会得到「Session not found: <路径>」。backendSessionFile 只给 OMP 用。
+        const resumeId = binding.backend === 'omp'
+          ? (binding.backendSessionFile ?? binding.backendSessionId)
+          : binding.backendSessionId
+        try {
+          await provider.resumeSession({
+            cwd,
+            backendSessionId: resumeId,
+            model,
+            thinking,
+            planMode: binding.planMode,
+            ...(mcpServers === undefined ? {} : { mcpServers }),
+          })
+        } catch (error) {
+          // 旧绑定：Codex forked rollout 的文件名后缀不是线程 id（session_meta 里的才是），
+          // 之前把 fork id 当成了 backendSessionId。用文件头里的真实线程 id 重试并修好绑定。
+          const message = error instanceof Error ? error.message : String(error)
+          const fixable = binding.backend === 'codex' && binding.backendSessionFile !== undefined && /Session not found/i.test(message)
+          if (!fixable) throw error
+          const realId = await readCodexRolloutSessionId(binding.backendSessionFile!)
+          if (realId === undefined || realId === binding.backendSessionId) throw error
+          recordEvent('adapter', `codex binding id healed ${binding.backendSessionId} -> ${realId} session=${dshSessionId}`)
+          await provider.resumeSession({
+            cwd,
+            backendSessionId: realId,
+            model,
+            thinking,
+            planMode: binding.planMode,
+            ...(mcpServers === undefined ? {} : { mcpServers }),
+          })
+          await this.store.update(dshSessionId, { backendSessionId: realId })
+        }
       }
-    } else if (binding === undefined) {
-      const session = await provider.createSession({
-        cwd,
-        model,
-        thinking,
-        planMode: false,
-        ...(mcpServers === undefined ? {} : { mcpServers }),
-      })
-      await this.store.putIfAbsent(dshSessionId, session, cwd)
-    } else {
-      await provider.resumeSession({
-        cwd,
-        backendSessionId: binding.backendSessionFile ?? binding.backendSessionId,
-        model,
-        thinking,
-        planMode: binding.planMode,
-        ...(mcpServers === undefined ? {} : { mcpServers }),
-      })
+    } catch (error) {
+      await provider.dispose().catch(() => undefined)
+      throw error
     }
     this.providers.set(dshSessionId, provider)
-    // 宿主工具：走后端原生通道（OMP 的 set_host_tools），而不是把工具包成 MCP server。
-    // 原生通道可以在会话中途热更新工具集，MCP 扩展那份是会话创建时写死的。
-    await this.applyHostTools(dshSessionId, provider, toolBridge)
     return provider
   }
 
