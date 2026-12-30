@@ -687,6 +687,9 @@ export class BackendAdapter extends LlmAdapter {
       if (steerHandler !== undefined && this.activeSteers.get(sessionId) === steerHandler) {
         this.activeSteers.delete(sessionId)
       }
+      // 后端中断/崩溃/取消时仍有已声明的 tool-call 没收尾：DSH 马上要写 step/end，
+      // 未闭合的调用会让 step/end 被校验拒绝、整份会话历史无法再加载。先补 error 结果。
+      this.toolJournal.settlePending(sessionId)
     }
     debug('stream finalize')
     for (const chunk of translator.finalize()) yield chunk

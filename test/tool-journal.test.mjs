@@ -20,8 +20,9 @@ function fakeSession({ failAssistant = false } = {}) {
     appended,
     append(type, data, opts) {
       if (type === 'assistant/message' && failAssistant) throw new Error('surface rejected')
-      appended.push({ type, data, opts })
-      return { seq: appended.length - 1 }
+      const seq = appended.length
+      appended.push({ type, data, opts, seq })
+      return { seq }
     },
   }
   return session
@@ -109,7 +110,7 @@ test('clips oversized tool output', () => {
   assert.ok(text.endsWith('（已截断）'))
 })
 
-test('streaming tool updates append partial results and keep the call mapping for the final result', () => {
+test('streaming tool updates append once then replace, keeping a single advertised lifecycle', () => {
   const session = fakeSession()
   const journal = new BackendToolJournal(fakeContext(session))
   journal.record('session-1', { type: 'tool-call', callId: 'call-1', name: 'exec', arguments: { command: 'build' } }, context)
@@ -118,8 +119,14 @@ test('streaming tool updates append partial results and keep the call mapping fo
   journal.record('session-1', { type: 'tool-result', callId: 'call-1', result: 'done' }, context)
   const results = session.appended.filter(entry => entry.type === 'tool/result')
   assert.equal(results.length, 3)
-  // 最终结果仍关联到声明序号
-  assert.deepEqual(results.at(-1).opts.sourceEventSeqs, [1])
+  // 首条 append 关联声明序号；其后一律 replace 上一条结果，避免第二条 append 关闭生命周期后再开孤儿
+  assert.deepEqual(results[0].opts.sourceEventSeqs, [1])
+  assert.equal(results[0].opts.surfaceOp, 'append')
+  assert.deepEqual(results[1].opts.surfaceOp, { op: 'replace', startSeq: results[0].seq, endSeq: results[0].seq })
+  assert.deepEqual(results[2].opts.surfaceOp, { op: 'replace', startSeq: results[1].seq, endSeq: results[1].seq })
+  // replace 只允许改 content：message.id 等非 content 字段必须沿用首条结果
+  assert.equal(results[1].data.message.id, results[0].data.message.id)
+  assert.equal(results[2].data.message.id, results[0].data.message.id)
 })
 
 test('orphan streaming updates without a declared call are ignored', () => {
@@ -143,4 +150,51 @@ test('subagent spawn and completion project as a single tool card lifecycle', ()
   // 收尾后再 running 视为子代理恢复：重新声明一张新卡
   journal.record('session-1', { type: 'subagent', subagent: { subagentSessionId: 'child-1', state: { state: 'running' } } }, context)
   assert.equal(session.appended.filter(entry => entry.type === 'tool/call').length, 2)
+})
+
+test('partial then final tool result uses append once and replace afterwards', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-call', callId: 'c1', name: 'write', arguments: { path: 'a' } }, context)
+  journal.record('session-1', { type: 'tool-update', callId: 'c1', result: 'partial' }, context)
+  journal.record('session-1', { type: 'tool-update', callId: 'c1', result: 'more' }, context)
+  journal.record('session-1', { type: 'tool-result', callId: 'c1', result: 'done' }, context)
+  const results = session.appended.filter(entry => entry.type === 'tool/result')
+  assert.equal(results.length, 3)
+  assert.equal(results[0].opts.surfaceOp, 'append')
+  assert.deepEqual(results[1].opts.surfaceOp, { op: 'replace', startSeq: results[0].seq, endSeq: results[0].seq })
+  assert.deepEqual(results[2].opts.surfaceOp, { op: 'replace', startSeq: results[1].seq, endSeq: results[1].seq })
+})
+
+test('orphan tool result advertises a lifecycle before writing', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-result', callId: 'orphan', result: 'late' }, context)
+  const types = session.appended.map(entry => entry.type)
+  assert.deepEqual(types, ['assistant/message', 'tool/call', 'tool/result'])
+  assert.equal(session.appended[2].opts.surfaceOp, 'append')
+})
+
+test('settlePending closes an open tool call with an error result', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-call', callId: 'open-1', name: 'bash', arguments: { command: 'x' } }, context)
+  journal.settlePending('session-1')
+  const results = session.appended.filter(entry => entry.type === 'tool/result')
+  assert.equal(results.length, 1)
+  assert.equal(results[0].data.message.isError, true)
+  assert.equal(results[0].opts.surfaceOp, 'append')
+  // 幂等：再调一次不会重复写
+  journal.settlePending('session-1')
+  assert.equal(session.appended.filter(entry => entry.type === 'tool/result').length, 1)
+})
+
+test('settlePending ignores other sessions', () => {
+  const session = fakeSession()
+  const journal = new BackendToolJournal(fakeContext(session))
+  journal.record('session-1', { type: 'tool-call', callId: 'open-1', name: 'bash', arguments: {} }, context)
+  journal.settlePending('session-other')
+  assert.equal(session.appended.filter(entry => entry.type === 'tool/result').length, 0)
+  journal.settlePending('session-1')
+  assert.equal(session.appended.filter(entry => entry.type === 'tool/result').length, 1)
 })
