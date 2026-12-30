@@ -159,6 +159,11 @@ export interface BackendProvider {
   setModel(model: string): Promise<void>
   setThinking(level: string): Promise<void>
   setPlanMode(enabled: boolean): Promise<void>
+  /**
+   * 连接自检：只握手（initialize），不建会话、不发 prompt。返回协议版本与可读摘要。
+   * 不支持的后端由调用方回退到 listModels。
+   */
+  probeConnection?(): Promise<{ protocol: number; detail: string }>
   /** 运行中插话（steer）：把文本送进进行中的后端回合。仅支持的后端实现（当前 OMP）。 */
   steer?(text: string, images?: Array<{ data: string; mimeType: string }>): Promise<void>
   /**

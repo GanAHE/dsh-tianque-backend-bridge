@@ -100,6 +100,41 @@ interface AgentCapabilitiesLike {
   mcpCapabilities?: { http?: boolean }
   /** 支持 `session/load`（回放历史）；`session/resume` 不可用时的退路。 */
   loadSession?: boolean
+  /** 存在（通常是 `{}`）即表示支持 session/delete；不是布尔值。 */
+  sessionCapabilities?: { delete?: unknown }
+}
+
+/** 归一后的能力视图：v1 的 agentCapabilities.* 与 v2 的 capabilities.session.* 形状不同。 */
+export interface NormalizedCapabilities {
+  /** true=支持 HTTP MCP；false=明确不支持；undefined=未声明。 */
+  mcpHttp?: boolean
+  canDeleteSession: boolean
+  /** 只有 v1 有 session/load；v2 没有该方法。 */
+  loadSession: boolean
+}
+
+/**
+ * v2 的 initialize 响应把能力放在 `capabilities.session.*`（不是 v1 的
+ * `agentCapabilities`），且 mcp.http / delete 都是「对象存在即支持」。按协议版本
+ * 归一，避免把 v1 形状套在 v2 上（实测 codex-acp v2 只返回 v2 形状）。
+ */
+export function normalizeCapabilities(initialized: unknown, protocol: 1 | 2): NormalizedCapabilities {
+  if (protocol === 2) {
+    const session = (initialized as { capabilities?: { session?: { mcp?: { http?: unknown }; delete?: unknown } } } | undefined)
+      ?.capabilities?.session
+    const mcp = session?.mcp
+    return {
+      ...(mcp === undefined || mcp === null ? {} : { mcpHttp: mcp.http !== undefined && mcp.http !== null }),
+      canDeleteSession: session?.delete !== undefined && session?.delete !== null,
+      loadSession: false,
+    }
+  }
+  const caps = (initialized as { agentCapabilities?: AgentCapabilitiesLike } | undefined)?.agentCapabilities
+  return {
+    ...(caps?.mcpCapabilities === undefined ? {} : { mcpHttp: caps.mcpCapabilities.http === true }),
+    canDeleteSession: caps?.sessionCapabilities?.delete !== undefined && caps?.sessionCapabilities?.delete !== null,
+    loadSession: caps?.loadSession === true,
+  }
 }
 
 function debug(line: string): void {
@@ -200,7 +235,11 @@ class AsyncQueue<T> implements AsyncIterable<T> {
 }
 
 function configOption(options: readonly SessionConfigOption[] | null | undefined, id: string): SessionConfigOption | undefined {
-  return options?.find(option => option.id === id)
+  // v1 的配置项字段是 id；v2（codex-acp 2.16 实测）改成了 configId。
+  return options?.find(option => {
+    const shaped = option as unknown as { id?: string; configId?: string }
+    return (shaped.id ?? shaped.configId) === id
+  })
 }
 
 function selectOptions(option: SessionConfigOption | undefined): Array<{ value: string; name: string }> {
@@ -273,6 +312,7 @@ export class AcpBackendProvider implements BackendProvider {
   private session: BackendSession | undefined
   private configOptions: readonly SessionConfigOption[] | null | undefined
   private agentCapabilities: AgentCapabilitiesLike | undefined
+  private capabilities: NormalizedCapabilities = { canDeleteSession: false, loadSession: false }
   private queue: AsyncQueue<BackendEvent> | undefined
   private readonly permissions = new Map<string, PendingPermission>()
   private usage: BackendUsage | undefined
@@ -291,6 +331,8 @@ export class AcpBackendProvider implements BackendProvider {
   private readonly planOption: { id: string; plan: string; build: string } | undefined
   private lastSandbox: string | undefined
   private protocolUsed: 1 | 2 = 1
+  private authMethods: string[] = []
+  private permissionCounter = 0
 
   constructor(private readonly options: AcpBackendProviderOptions) {
     this.id = options.id ?? 'opencode'
@@ -312,13 +354,31 @@ export class AcpBackendProvider implements BackendProvider {
       this.options.args ?? ['acp'],
       env,
     )
-    const proc = spawner(resolved.command, resolved.args, {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    let proc: ChildProcess
+    try {
+      proc = spawner(resolved.command, resolved.args, {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      // Windows 无 shell spawn 遇到 .cmd/脚本 shim 会 ENOENT；转成可读的后端失败，
+      // 绝不让同步异常逃出去把宿主进程带崩。
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new Error(`无法启动 ${this.id} 后端命令 ${resolved.command}：${reason}（请在配置页使用识别到的可执行文件，或改用 node + 脚本路径）`)
+    }
     this.proc = proc
+    // Windows 无 shell spawn 的 ENOENT 走**异步 error 事件**（不是同步 throw）：
+    // 不挂 handler 就是未捕获异常，直接把宿主进程带崩（实测崩溃循环根因）。
+    let failSpawn: (error: Error) => void = () => {}
+    const spawnFailure = new Promise<never>((_, reject) => { failSpawn = reject })
+    proc.once('error', error => {
+      const reason = error instanceof Error ? error.message : String(error)
+      const wrapped = new Error(`无法启动 ${this.id} 后端命令 ${resolved.command}：${reason}（请在配置页使用识别到的可执行文件，或改用 node + 脚本路径）`)
+      ;(wrapped as Error & { spawnFailure?: boolean }).spawnFailure = true
+      failSpawn(wrapped)
+    })
     proc.stderr?.setEncoding('utf8')
     proc.stderr?.on('data', chunk => {
       for (const line of chunk.toString().split(/\r?\n/)) if (line.trim() !== '') this.options.onStderr?.(line)
@@ -339,16 +399,27 @@ export class AcpBackendProvider implements BackendProvider {
     let initialized: { agentCapabilities?: AgentCapabilitiesLike; protocolVersion?: number }
     try {
       initialized = await withTimeout(
-        connection.agent.request(methods.agent.initialize, {
+        Promise.race([
+          connection.agent.request(methods.agent.initialize, {
           protocolVersion: useV2 ? 2 : PROTOCOL_VERSION,
           clientCapabilities: {
             session: { compaction: true },
           },
           ...(useV2 ? { info: { name: 'dsh-tianque-backend-bridge', version: '0.2.0' } } : {}),
-        }),
+          }),
+          spawnFailure,
+        ]),
         this.options.startTimeoutMs ?? 120_000,
       )
     } catch (error) {
+      // spawn 失败（命令不存在等）不是协议问题：不做 v2→v1 回退，直接报可读错误。
+      if ((error as Error & { spawnFailure?: boolean }).spawnFailure === true) {
+        connection.close()
+        proc.stdin?.end()
+        proc.kill('SIGTERM')
+        this.proc = undefined
+        throw error
+      }
       // v2 是 experimental：只支持 v1 的 agent 会在这里失败（响应缺 v2 必需字段等）。
       // 回退 v1 重建连接，保证 OpenCode 等老 agent 不被升级拖坏。
       connection.close()
@@ -360,8 +431,10 @@ export class AcpBackendProvider implements BackendProvider {
       return await this.connect(cwd, true)
     }
     this.protocolUsed = useV2 && initialized.protocolVersion === 2 ? 2 : 1
+    this.authMethods = ((initialized as { authMethods?: Array<{ id?: string }> }).authMethods ?? []).map(method => method.id ?? '').filter(Boolean)
     this.connection = connection
     this.agentCapabilities = initialized.agentCapabilities
+    this.capabilities = normalizeCapabilities(initialized, this.protocolUsed)
     recordEvent('acp', `connected id=${this.id} protocol=${this.protocolUsed}`)
     debug(`initialized capabilities=${JSON.stringify(initialized.agentCapabilities)}`)
     return connection
@@ -387,7 +460,7 @@ export class AcpBackendProvider implements BackendProvider {
   private mcpInjection(options: { mcpServers?: Array<{ name: string; url: string }> }): McpServer[] {
     const servers = mcpServersOf(options)
     if (servers.length === 0) return []
-    const http = this.agentCapabilities?.mcpCapabilities?.http
+    const http = this.capabilities.mcpHttp
     if (http === false) {
       this.options.onStderr?.(`[${this.id}] agent does not support HTTP MCP; skipping DSH tool bridge injection`)
       return []
@@ -396,6 +469,24 @@ export class AcpBackendProvider implements BackendProvider {
       this.options.onStderr?.(`[${this.id}] agent did not advertise MCP capabilities; DSH tool bridge may be unavailable`)
     }
     return servers
+  }
+
+  /** 只握手不建会话：供配置页「测试连接」使用，不在用户后端留下测试会话。 */
+  async probeConnection(): Promise<{ protocol: number; detail: string }> {
+    const cwd = join(homedir(), '.dsh', 'tianque-backend-bridge', `${this.id}-probe`)
+    mkdirSync(cwd, { recursive: true })
+    try {
+      await this.connect(cwd)
+      const http = this.capabilities.mcpHttp
+      const detail = [
+        `协议 v${this.protocolUsed}`,
+        `HTTP MCP ${http === true ? '可用' : http === false ? '不支持（DSH 工具桥不可注入）' : '未声明'}`,
+        this.authMethods.length === 0 ? '登录态未声明' : `认证方式 ${this.authMethods.join('/')}`,
+      ].join('；')
+      return { protocol: this.protocolUsed, detail }
+    } finally {
+      await this.closeConnection()
+    }
   }
 
   async listModels(): Promise<BackendModel[]> {
@@ -427,7 +518,13 @@ export class AcpBackendProvider implements BackendProvider {
       this.modelCache = { at: Date.now(), models }
       return models
     } finally {
-      if (sessionId !== undefined) await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined)
+      if (sessionId !== undefined) {
+        await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined)
+        // 模型探测用的临时会话不能留在用户的会话列表里：支持 delete 就删掉。
+        if (this.capabilities.canDeleteSession) {
+          await connection.agent.request(methods.agent.session.delete, { sessionId }).catch(() => undefined)
+        }
+      }
       await this.closeConnection()
     }
   }
@@ -544,7 +641,7 @@ export class AcpBackendProvider implements BackendProvider {
       // （带可操作提示）抛给用户，不能换个方法再撞一次墙并把提示覆盖掉。
       const message = error instanceof Error ? error.message : String(error)
       const unsupported = /method not found|unknown method|unsupported|not implemented|-32601/i.test(message)
-      if (!unsupported || this.agentCapabilities?.loadSession !== true) throw error
+      if (!unsupported || !this.capabilities.loadSession) throw error
       recordEvent('acp', `resume unsupported id=${this.id}; falling back to session/load`)
       response = await connection.agent.request(methods.agent.session.load, params)
     }
@@ -573,7 +670,7 @@ export class AcpBackendProvider implements BackendProvider {
       clearTimeout(timer)
       timer = setTimeout(() => {
         recordEvent('acp', `prompt stalled id=${this.id} after ${ms}ms`)
-        void this.cancel()
+        void this.cancel().catch(() => undefined)
         queue.fail(new Error(`${this.id} 后端 ${Math.round(ms / 1000)} 秒内没有任何响应（上游可能报错或正在重试），已中止本轮；可重试或检查后端登录/网络`))
       }, ms)
       timer.unref()
@@ -616,7 +713,7 @@ export class AcpBackendProvider implements BackendProvider {
       queue.close()
     }).catch(error => queue.fail(error instanceof Error ? error : new Error(String(error))))
     const onAbort = (): void => {
-      void this.cancel()
+      void this.cancel().catch(() => undefined)
       queue.push({ type: 'complete', stopReason: 'cancelled' })
       queue.close()
     }
@@ -683,7 +780,7 @@ export class AcpBackendProvider implements BackendProvider {
         queue.close()
       }).catch(error => queue.fail(error instanceof Error ? error : new Error(String(error))))
       const onAbort = (): void => {
-        void this.cancel()
+        void this.cancel().catch(() => undefined)
         queue.push({ type: 'complete', stopReason: 'cancelled' })
         queue.close()
       }
@@ -776,13 +873,18 @@ export class AcpBackendProvider implements BackendProvider {
         return { type: 'tool-update', callId: update.toolCallId, result: update.rawOutput }
       case 'plan':
         return { type: 'plan', entries: update.entries }
-      case 'usage_update':
+      case 'usage_update': {
+        // v2 的 used/size 都是可空字段（可能只带 cost）；null/undefined 不能当成数字用。
+        const used = (update as { used?: number | null }).used
+        const size = (update as { size?: number | null }).size
+        if (typeof used !== 'number' || typeof size !== 'number' || !Number.isFinite(used) || !Number.isFinite(size) || size <= 0) return undefined
         this.context = {
-          used: update.used,
-          size: update.size,
-          percent: update.size > 0 ? (update.used / update.size) * 100 : 0,
+          used,
+          size,
+          percent: (used / size) * 100,
         }
         return { type: 'context', usage: this.context }
+      }
       case 'config_option_update':
         this.configOptions = update.configOptions
         return undefined
@@ -793,11 +895,29 @@ export class AcpBackendProvider implements BackendProvider {
   }
 
   private onPermission(params: RequestPermissionRequest): Promise<{ outcome: { outcome: 'selected'; optionId: string } } | { outcome: { outcome: 'cancelled' } }> {
+    // v1: { sessionId, toolCall: {...}, options }
+    // v2: { sessionId, title, description?, subject?: { type: 'tool_call', toolCall } | { type: 'command', command, cwd }, options }
+    // 用 v2 形状的权限请求没有 params.toolCall——直接读会抛 TypeError，用户永远等不到批准。
+    const shape = params as unknown as {
+      title?: string
+      description?: string
+      subject?: {
+        type?: string
+        toolCall?: { toolCallId?: string; kind?: string; title?: string }
+        toolCallId?: string
+      }
+    }
+    const toolCall = params.toolCall
+      ?? (shape.subject?.type === 'tool_call' ? shape.subject.toolCall : undefined)
+    const commandSubject = shape.subject?.type === 'command' ? shape.subject : undefined
+    const toolCallId = toolCall?.toolCallId ?? commandSubject?.toolCallId
+    this.permissionCounter = (this.permissionCounter ?? 0) + 1
     const request: BackendPermissionRequest = {
-      id: `${params.sessionId}:${params.toolCall.toolCallId}`,
+      id: `${params.sessionId}:${toolCallId ?? `permission-${this.permissionCounter}`}`,
       sessionId: params.sessionId,
-      toolName: params.toolCall.kind ?? 'tool',
-      title: params.toolCall.title ?? `${this.id} approval`,
+      toolName: toolCall?.kind ?? (commandSubject !== undefined ? 'command' : 'tool'),
+      title: shape.title ?? toolCall?.title ?? `${this.id} approval`,
+      ...(typeof shape.description === 'string' && shape.description !== '' ? { description: shape.description } : {}),
       options: params.options.map(option => ({
         id: option.optionId,
         name: option.name,
@@ -822,10 +942,14 @@ export class AcpBackendProvider implements BackendProvider {
     const connection = this.connection
     const session = this.session
     if (connection === undefined || session === undefined) throw new Error(`${this.id} session is not open`)
-    if (configOption(this.configOptions, configId) === undefined) return
+    const option = configOption(this.configOptions, configId)
+    if (option === undefined) return
     const response = await connection.agent.request(methods.agent.session.setConfigOption, {
       sessionId: session.id,
       configId,
+      // v2 的 set_config_option 把值做成 union：必须带 type。codex-acp v2 实测
+      // params.type 不在 {'boolean','id'} 对应选项类型时直接 Invalid params。
+      ...(this.protocolUsed === 2 ? { type: option.type === 'boolean' ? 'boolean' : 'id' } : {}),
       value,
     })
     this.configOptions = response.configOptions

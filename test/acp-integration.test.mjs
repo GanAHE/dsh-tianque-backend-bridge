@@ -8,29 +8,55 @@ import { AcpBackendProvider } from '../lib/types/host/backends/acp-provider.js'
  * 进程内 ACP 桩：不拉起 opencode，只用 ndjson 扮演 agent 侧协议。
  * 用来覆盖「模型档位 / 会话恢复 / 卸载中断」这些真实后端才会踩到的路径。
  */
-function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 0, effortId = 'effort', modeValues = { plan: 'plan', build: 'build' }, loadOnly = false, collaborationMode = false, resumeLock = 'never', modeOptions, extraUpdates = [], v2 = false }) {
-  const state = { model: models[0], effort: efforts[models[0]][0], mode: modeValues.build, collaboration: 'default', prompts: 0, closes: 0, loaded: 0, resumeAttempts: 0 }
+function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 0, effortId = 'effort', modeValues = { plan: 'plan', build: 'build' }, loadOnly = false, collaborationMode = false, resumeLock = 'never', modeOptions, extraUpdates = [], v2 = false, deleteSession = false, v2McpHttp = false, permissionRequest }) {
+  const state = { model: models[0], effort: efforts[models[0]][0], mode: modeValues.build, collaboration: 'default', prompts: 0, closes: 0, loaded: 0, resumeAttempts: 0, news: 0, deletes: 0, permissionResponse: undefined }
+  let permissionResolve
 
-  const configOptions = () => [
-    { id: 'model', name: 'Model', type: 'select', currentValue: state.model, options: models.map(value => ({ value, name: value })) },
-    { id: effortId, name: 'Effort', type: 'select', currentValue: state.effort, options: efforts[state.model].map(value => ({ value, name: value })) },
-    { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: (modeOptions ?? [modeValues.build, modeValues.plan]).map(value => ({ value, name: value })) },
-    ...(collaborationMode ? [{ id: 'collaboration_mode', name: 'Collaboration', type: 'select', currentValue: state.collaboration, options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }] : []),
-  ]
+
+  const configOptions = () => {
+    const list = [
+      { id: 'model', name: 'Model', type: 'select', currentValue: state.model, options: models.map(value => ({ value, name: value })) },
+      { id: effortId, name: 'Effort', type: 'select', currentValue: state.effort, options: efforts[state.model].map(value => ({ value, name: value })) },
+      { id: 'mode', name: 'Mode', type: 'select', currentValue: state.mode, options: (modeOptions ?? [modeValues.build, modeValues.plan]).map(value => ({ value, name: value })) },
+      ...(collaborationMode ? [{ id: 'collaboration_mode', name: 'Collaboration', type: 'select', currentValue: state.collaboration, options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }] : []),
+    ]
+    // 真实 v2 agent（codex-acp 2.16 实测）把配置项字段改成了 configId。
+    return v2 ? list.map(({ id, ...rest }) => ({ configId: id, ...rest })) : list
+  }
 
   const send = (write, message) => write(`${JSON.stringify(message)}\n`)
 
   const handle = async (request, write) => {
     const { id, method, params } = request
+    if (method === undefined) {
+      // 客户端对 agent→client 请求的响应（权限批准）。
+      state.permissionResponse = request
+      permissionResolve?.()
+      return
+    }
     const fail = message => send(write, { jsonrpc: '2.0', id, error: { code: -32602, message } })
     switch (method) {
       case 'initialize':
-        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: v2 ? 2 : params.protocolVersion, ...(v2 ? { info: { name: 'stub', version: '0' } } : {}), agentCapabilities: { mcpCapabilities: { http: false }, ...(loadOnly ? { loadSession: true } : {}) } } })
+        // 真实 v2 agent（codex-acp 2.16）返回的是 v2 形状：capabilities.session.*，
+        // 且 mcp.http / delete 是「对象存在即支持」，不是布尔值。
+        if (v2) {
+          send(write, { jsonrpc: '2.0', id, result: {
+            protocolVersion: 2,
+            info: { name: 'stub', version: '0' },
+            capabilities: { session: { ...(v2McpHttp ? { mcp: { http: {} } } : {}), ...(deleteSession ? { delete: {} } : {}) } },
+            authMethods: [{ id: 'stub-login' }],
+          } })
+          return
+        }
+        send(write, { jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: false }, ...(loadOnly ? { loadSession: true } : {}), ...(deleteSession ? { sessionCapabilities: { delete: {} } } : {}) } } })
         return
       case 'session/new':
+        state.news += 1
         send(write, { jsonrpc: '2.0', id, result: { sessionId: 'ses_stub', configOptions: configOptions() } })
         return
       case 'session/set_config_option': {
+        // codex-acp v2：params.type 必须与选项类型匹配（select→'id'），否则 Invalid params。
+        if (v2 && params.type !== 'id') return fail('Invalid params: config option requires type')
         if (params.configId === 'model') {
           if (!models.includes(params.value)) return fail(`Invalid params: model not found: ${params.value}`)
           state.model = params.value
@@ -67,6 +93,13 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 
             send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'agent_thought_chunk', messageId: 'msg-thought', content: { type: 'text', text: '.' } } } })
           }
         }
+        if (permissionRequest !== undefined) {
+          send(write, { jsonrpc: '2.0', id: 'perm-1', method: 'session/request_permission', params: permissionRequest })
+          await new Promise(resolve => {
+            permissionResolve = resolve
+            setTimeout(resolve, 1500)
+          })
+        }
         if (v2) {
           send(write, { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses_stub', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } })
           send(write, { jsonrpc: '2.0', id, result: { messageId: 'msg-turn' } })
@@ -86,6 +119,10 @@ function createStubAgent ({ models, efforts, promptDelayMs = 0, silentDelayMs = 
       case 'session/load':
         state.loaded += 1
         send(write, { jsonrpc: '2.0', id, result: { sessionId: params.sessionId, configOptions: configOptions() } })
+        return
+      case 'session/delete':
+        state.deletes += 1
+        send(write, { jsonrpc: '2.0', id, result: {} })
         return
       case 'session/close':
         state.closes += 1
@@ -407,5 +444,128 @@ test('a v1-only agent falls back from v2 without breaking the session', async ()
   const events = []
   for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
   assert.equal(events.at(-1).stopReason, 'end_turn')
+  await acp.dispose()
+})
+
+test('connection probe only handshakes and never creates a session', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] } })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-opencode', spawn: agent.spawn })
+  const result = await acp.probeConnection()
+  assert.equal(result.protocol, 1)
+  assert.ok(result.detail.includes('协议 v1'))
+  assert.equal(agent.state.news, 0)
+  assert.equal(agent.state.prompts, 0)
+  await acp.dispose()
+})
+
+test('model discovery deletes its temporary session when the agent supports delete', async () => {
+  const agent = createStubAgent({ models: ['laptop/a'], efforts: { 'laptop/a': ['default'] }, deleteSession: true })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex' })
+  await acp.listModels()
+  assert.equal(agent.state.news, 1)
+  assert.equal(agent.state.deletes, 1)
+  await acp.dispose()
+})
+
+test('async spawn ENOENT becomes a readable backend failure, never an uncaught crash', async () => {
+  const spawn = () => {
+    const child = new EventEmitter()
+    Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: 1, exitCode: null, kill: () => true })
+    setTimeout(() => child.emit('error', Object.assign(new Error('spawn npx ENOENT'), { code: 'ENOENT' })), 5)
+    return child
+  }
+  const acp = new AcpBackendProvider({ id: 'codex', command: 'npx', args: ['-y', 'x'], cwd: process.cwd(), spawn })
+  await assert.rejects(() => acp.probeConnection(), /无法启动 codex 后端命令/)
+  await acp.dispose()
+})
+
+test('v2 capabilities are read from capabilities.session (mcp.http and delete are objects)', async () => {
+  const agent = createStubAgent({ models: ['gpt-6.3-astra'], efforts: { 'gpt-6.3-astra': ['low'] }, v2: true, v2McpHttp: true, deleteSession: true })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  const probe = await acp.probeConnection()
+  assert.equal(probe.protocol, 2)
+  assert.ok(probe.detail.includes('HTTP MCP 可用'), probe.detail)
+  const models = await acp.listModels()
+  assert.ok(models.length > 0)
+  assert.equal(agent.state.deletes, 1, 'v2 codex advertises delete as an object; discovery session must be deleted')
+  await acp.dispose()
+})
+
+test('v2 permission requests use subject instead of toolCall and are answered', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'],
+    efforts: { 'gpt-6.3-astra': ['low'] },
+    v2: true,
+    permissionRequest: {
+      sessionId: 'ses_stub',
+      title: 'Run command',
+      description: 'needs approval',
+      subject: { type: 'tool_call', toolCall: { toolCallId: 'tc-1', kind: 'execute', title: 'run tests' } },
+      options: [
+        { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    },
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  const seen = []
+  acp.setPermissionResolver(async request => { seen.push(request); return { kind: 'allow', scope: 'once' } })
+  await acp.createSession({ cwd: process.cwd(), model: 'gpt-6.3-astra', thinking: 'low' })
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) {
+    if (event.type === 'permission') await acp.handlePermission(event.request)
+  }
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].toolName, 'execute')
+  assert.equal(seen[0].title, 'Run command')
+  assert.equal(seen[0].description, 'needs approval')
+  assert.equal(agent.state.permissionResponse?.result?.outcome?.outcome, 'selected')
+  assert.equal(agent.state.permissionResponse?.result?.outcome?.optionId, 'allow')
+  await acp.dispose()
+})
+
+test('v2 permission request with a command subject still reaches the resolver', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'],
+    efforts: { 'gpt-6.3-astra': ['low'] },
+    v2: true,
+    permissionRequest: {
+      sessionId: 'ses_stub',
+      title: 'Run shell',
+      subject: { type: 'command', command: 'npm test', cwd: process.cwd(), toolCallId: 'cm-1' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    },
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  const seen = []
+  acp.setPermissionResolver(async request => { seen.push(request); return { kind: 'allow', scope: 'once' } })
+  await acp.createSession({ cwd: process.cwd(), model: 'gpt-6.3-astra', thinking: 'low' })
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) {
+    if (event.type === 'permission') await acp.handlePermission(event.request)
+  }
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].toolName, 'command')
+  assert.equal(seen[0].id, 'ses_stub:cm-1')
+  await acp.dispose()
+})
+
+test('v2 usage_update with null fields is ignored instead of corrupting context usage', async () => {
+  const agent = createStubAgent({
+    models: ['gpt-6.3-astra'],
+    efforts: { 'gpt-6.3-astra': ['low'] },
+    v2: true,
+    extraUpdates: [
+      { sessionUpdate: 'usage_update', used: null, size: null },
+      { sessionUpdate: 'usage_update', used: 1000, size: 262144 },
+    ],
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub-codex', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  await acp.createSession({ cwd: process.cwd(), model: 'gpt-6.3-astra', thinking: 'low' })
+  const contexts = []
+  for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) {
+    if (event.type === 'context') contexts.push(event.usage)
+  }
+  assert.equal(contexts.length, 1)
+  assert.equal(contexts[0].used, 1000)
+  assert.equal(contexts[0].size, 262144)
   await acp.dispose()
 })
