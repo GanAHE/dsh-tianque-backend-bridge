@@ -1,3 +1,4 @@
+import { AcpProjection, type AcpUpdate } from './acp-projection.js'
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -332,6 +333,7 @@ export class AcpBackendProvider implements BackendProvider {
   private lastSandbox: string | undefined
   private protocolUsed: 1 | 2 = 1
   private authMethods: string[] = []
+  private projection = new AcpProjection()
   private permissionCounter = 0
 
   constructor(private readonly options: AcpBackendProviderOptions) {
@@ -693,6 +695,9 @@ export class AcpBackendProvider implements BackendProvider {
     const watch = this.watchStall(queue)
     rearm = watch.rearm
     disarm = watch.disarm
+    this.context = undefined
+    this.usage = undefined
+    this.projection = new AcpProjection()
     this.queue = queue
     const prompt: ContentBlock[] = [{ type: 'text', text: input.text }]
     for (const image of input.images ?? []) prompt.push({ type: 'image', data: image.data, mimeType: image.mimeType })
@@ -817,6 +822,11 @@ export class AcpBackendProvider implements BackendProvider {
     if (this.session === undefined || notification.sessionId !== this.session.id) return
     const queue = this.queue
     if (queue === undefined) return
+    const projected = this.projection.project(notification.update as unknown as AcpUpdate)
+    if (projected !== undefined) {
+      for (const event of projected) queue.push(event)
+      return
+    }
     const event = this.convertUpdate(notification.update)
     if (event !== undefined) {
       queue.push(event)
@@ -832,20 +842,16 @@ export class AcpBackendProvider implements BackendProvider {
       sessionUpdate?: string
       plan?: { type?: string; entries?: unknown[]; content?: string }
       entries?: unknown[]
-      terminalId?: string
-      toolCallId?: string
-      data?: unknown
-      content?: unknown
     }
-    // v2 变体（v1 类型 union 里没有）：流式终端 / 工具内容增量投影成 tool-update。
-    if (extra.sessionUpdate === 'terminal_output_chunk' && extra.terminalId !== undefined) {
-      return { type: 'tool-update', callId: extra.terminalId, result: extra.data }
-    }
-    if (extra.sessionUpdate === 'tool_call_content_chunk' && extra.toolCallId !== undefined) {
-      return { type: 'tool-update', callId: extra.toolCallId, result: extra.content }
+    if (extra.sessionUpdate === 'notice') {
+      const notice = update as unknown as { severity: string; title: string; description?: string }
+      if (notice.severity === 'error') return { type: 'error', message: [notice.title, notice.description].filter(Boolean).join(' ') }
     }
     if (extra.sessionUpdate === 'state_update') {
-      const state = update as unknown as { state?: string; stopReason?: string }
+      const state = update as unknown as { state?: string; stopReason?: string; error?: { message?: string } }
+      if (state.state === 'idle' && state.stopReason === 'error' && state.error?.message) {
+        return { type: 'complete', stopReason: 'error', failure: { code: 'ACP_ERROR', message: state.error.message } }
+      }
       if (state.state === 'idle') return { type: 'complete', stopReason: state.stopReason ?? 'end_turn' }
       return undefined
     }
@@ -861,23 +867,6 @@ export class AcpBackendProvider implements BackendProvider {
       return { type: 'subagent', subagent: update }
     }
     switch (update.sessionUpdate) {
-      case 'agent_message_chunk':
-        return update.content.type === 'text' ? { type: 'text-delta', text: update.content.text } : undefined
-      case 'agent_thought_chunk':
-        return update.content.type === 'text' ? { type: 'reasoning-delta', text: update.content.text } : undefined
-      case 'tool_call':
-        return {
-          type: 'tool-call',
-          callId: update.toolCallId,
-          name: update.kind ?? 'tool',
-          arguments: update.rawInput,
-          title: update.title,
-        }
-      case 'tool_call_update':
-        if (update.status === 'completed' || update.status === 'failed') {
-          return { type: 'tool-result', callId: update.toolCallId, result: update.rawOutput, isError: update.status === 'failed' }
-        }
-        return { type: 'tool-update', callId: update.toolCallId, result: update.rawOutput }
       case 'plan':
         return { type: 'plan', entries: update.entries }
       case 'usage_update': {

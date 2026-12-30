@@ -569,3 +569,39 @@ test('v2 usage_update with null fields is ignored instead of corrupting context 
   assert.equal(contexts[0].size, 262144)
   await acp.dispose()
 })
+
+test('Codex ACP v2 update-only tools survive terminal chunks, snapshots and empty completion', async () => {
+  const { BackendToolJournal } = await import('../lib/types/host/backend/tool-journal.js')
+  const bytes = Buffer.from('结果正常')
+  const agent = createStubAgent({
+    models: ['m'], efforts: { m: ['low'] }, v2: true,
+    extraUpdates: [
+      { sessionUpdate: 'agent_message', messageId: 'msg-1', content: [{ type: 'text', text: 'ok' }] },
+      { sessionUpdate: 'agent_message', messageId: 'msg-2', content: [{ type: 'text', text: '完成' }] },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'cmd', name: 'shell', kind: 'execute', title: '查询', rawInput: { command: 'pwd' }, status: 'in_progress' },
+      { sessionUpdate: 'tool_call_content_chunk', toolCallId: 'cmd', content: { type: 'terminal', terminalId: 'term' } },
+      ...[bytes.subarray(0, 2), bytes.subarray(2)].map(data => ({ sessionUpdate: 'terminal_output_chunk', terminalId: 'term', data: data.toString('base64') })),
+      { sessionUpdate: 'tool_call_update', toolCallId: 'cmd', status: 'completed' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'cmd', status: 'completed' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'read', kind: 'read', title: 'README.md', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '文件内容' } }] },
+    ],
+  })
+  const acp = new AcpBackendProvider({ cwd: process.cwd(), command: 'stub', spawn: agent.spawn, id: 'codex', protocol: 'v2' })
+  try {
+    await acp.createSession({ cwd: process.cwd() })
+    const log = []
+    const journal = new BackendToolJournal({ get: () => ({ get: () => ({ log, append (type, data) { log.push({ type, data }); return { seq: log.length - 1 } } }) }) })
+    let text = ''
+    for await (const event of acp.prompt({ text: 'hi', signal: new AbortController().signal })) {
+      journal.record('s', event, { provider: 'tianque-codex', model: 'm' })
+      if (event.type === 'text-delta') text += event.text
+    }
+    journal.settlePending('s')
+    assert.equal(text, 'ok完成')
+    const calls = log.filter(e => e.type === 'tool/call')
+    assert.deepEqual(calls.map(e => e.data.name), ['shell', 'read'])
+    assert.equal(JSON.parse(calls[0].data.arguments).command, 'pwd')
+    const results = log.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0].text)
+    assert.deepEqual(results.slice(-2), ['结果正常', '文件内容'])
+  } finally { await acp.dispose() }
+})
