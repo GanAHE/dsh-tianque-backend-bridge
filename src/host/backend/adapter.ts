@@ -230,8 +230,6 @@ export class BackendAdapter extends LlmAdapter {
   private readonly hostToolSignatures = new Map<string, string>()
   private readonly legacyNotice = new Map<string, string>()
   private readonly usageRejected = new Set<string>()
-  /** 后端自报的上下文占用（prompt 规模），聚合 usage 的替身。 */
-  private readonly contextUsed = new Map<string, number>()
   /** 已交付卡片的路径：同会话不重复发卡。 */
   private readonly presentedPaths = new Map<string, Set<string>>()
   /** 进行中的后端 prompt 的插话入口（sessionId → steer）。 */
@@ -266,18 +264,18 @@ export class BackendAdapter extends LlmAdapter {
       this.hostToolSignatures.delete(sessionId)
       this.legacyNotice.delete(sessionId)
       this.usageRejected.delete(sessionId)
-      this.contextUsed.delete(sessionId)
+      this.presentedPaths.delete(sessionId)
       this.activeSteers.delete(sessionId)
       const provider = this.providers.get(sessionId)
       if (provider !== undefined) {
         this.providers.delete(sessionId)
-        void provider.dispose()
+        void provider.dispose().catch(() => undefined)
       }
-      void this.closeBridge(sessionId)
+      void this.closeBridge(sessionId).catch(() => undefined)
     })
     // DSH 运行中插话（steer）：插入 inbox next-step 的用户消息 → 立即转发给可 steer 的后端（OMP）。
     ctx.on('agent/inbox/inserted', (payload) => {
-      void this.forwardSteer(payload as unknown as { agent: Agent; message: SteerMessageLike })
+      void this.forwardSteer(payload as unknown as { agent: Agent; message: SteerMessageLike }).catch(() => undefined)
     })
   }
 
@@ -610,7 +608,7 @@ export class BackendAdapter extends LlmAdapter {
     // 工具集在本步发生变化时，热更新后端的宿主工具声明。
     await this.applyHostTools(sessionId, provider, toolBridge)
     // 本轮的模型窗口：用来识别「聚合型 usage」，避免把累计值当成上下文占用。
-    const modelContextWindow = await this.resolveModel(options.provider, model)
+    const modelContextWindow = catalog.find(entry => entry.id === model)?.contextWindow ?? await this.resolveModel(options.provider, model)
       .then(info => info.context?.contextWindow)
       .catch(() => undefined)
     const prompt = await extractPrompt(this.ctx, options.messages, options.signal)
@@ -654,6 +652,8 @@ export class BackendAdapter extends LlmAdapter {
       await this.store.update(sessionId, { planMode: plan })
     }
     const translator = new BackendStreamTranslator()
+    let contextUsed: number | undefined
+    let windowSize = modelContextWindow
     // 本轮产物候选：工具参数里的路径 + 正文里的真实路径，轮尾统一发原生交付卡片。
     const produced = new Map<string, string | undefined>()
     let textBuffer = ''
@@ -670,7 +670,9 @@ export class BackendAdapter extends LlmAdapter {
           continue
         }
         if (event.type === 'context') {
-          this.contextUsed.set(sessionId, event.usage.used)
+          const { used, size } = event.usage
+          if (size > 0) windowSize = modelContextWindow ?? size
+          if (used > 0 && used <= size && used <= (windowSize ?? size)) contextUsed = used
           continue
         }
         // 后端自己执行的工具：只投影成会话事件供界面显示，不交给 DSH 的工具管线。
@@ -679,19 +681,7 @@ export class BackendAdapter extends LlmAdapter {
           for (const path of pathsFromArguments(event.arguments)) produced.set(path, `${event.name} 产物`)
         }
         if (event.type === 'text-delta' && textBuffer.length < 200_000) textBuffer += event.text
-        for (const chunk of translator.push(event)) {
-          if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, modelContextWindow)) {
-            // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
-            const corrected = correctedUsage(chunk.usage, this.contextUsed.get(sessionId))
-            if (!this.usageRejected.has(sessionId)) {
-              this.usageRejected.add(sessionId)
-              recordEvent('adapter', `usage replaced: aggregate ${chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0)} tokens > contextWindow ${String(modelContextWindow)} for ${options.provider}/${model}${corrected === undefined ? ' (dropped)' : ` -> contextUsed ${corrected.inputTokens}`}`)
-            }
-            if (corrected !== undefined) yield { type: 'usage', usage: corrected }
-            continue
-          }
-          yield chunk
-        }
+        for (const chunk of translator.push(event)) yield chunk
       }
     } finally {
       if (steerHandler !== undefined && this.activeSteers.get(sessionId) === steerHandler) {
@@ -702,7 +692,19 @@ export class BackendAdapter extends LlmAdapter {
       this.toolJournal.settlePending(sessionId)
     }
     debug('stream finalize')
-    for (const chunk of translator.finalize()) yield chunk
+    for (const chunk of translator.finalize()) {
+      if (chunk.type === 'usage' && !usageFitsContext(chunk.usage, windowSize)) {
+        // 聚合值（会话累计/多步之和）不能当成本次请求的用量：优先后端自报的上下文占用。
+        const corrected = correctedUsage(chunk.usage, contextUsed)
+        if (!this.usageRejected.has(sessionId)) {
+          this.usageRejected.add(sessionId)
+          recordEvent('adapter', `usage replaced: aggregate ${chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0)} tokens > contextWindow ${String(windowSize)} for ${options.provider}/${model}${corrected === undefined ? ' (dropped)' : ` -> contextUsed ${corrected.inputTokens}`}`)
+        }
+        if (corrected !== undefined) yield { type: 'usage', usage: corrected }
+        continue
+      }
+      yield chunk
+    }
     this.presentTurnFiles(sessionId, produced, textBuffer, { provider: options.provider, model })
   }
 

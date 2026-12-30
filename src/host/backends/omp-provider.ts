@@ -272,6 +272,9 @@ export class OmpBackendProvider implements BackendProvider {
     const client = this.client
     if (client === undefined || this.session === undefined) throw new Error('OMP session is not open')
     let baseline = await client.getUsage().catch(() => undefined)
+    // 最近一段切片的 prompt 规模：OMP 的 get_state.contextUsage.tokens 实测是累计
+    // 处理量（会远超窗口），不能直接当上下文占用；用切片压力兜底校正。
+    let lastPressure = 0
     try {
       for await (const event of client.prompt(input.text, input.images ?? [], input.signal, this.session.id)) {
         yield event
@@ -283,22 +286,37 @@ export class OmpBackendProvider implements BackendProvider {
           if (after !== undefined) {
             const usage = deltaUsage(baseline, after)
             baseline = after
-            if (usage !== undefined && hasUsage(usage)) yield { type: 'usage', usage }
+            if (usage !== undefined && hasUsage(usage)) {
+              lastPressure = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+              yield { type: 'usage', usage }
+            }
           }
         }
       }
     } finally {
       // 本轮可能被用户取消或插件卸载中断，客户端可能已关闭；后面只做尽力而为的用量补充。
       // 先报上下文占用：adapter 用它校正「聚合型 usage」，顺序反了只能用上一轮的值。
-      const context = await client.getContextUsage().catch(() => undefined)
-      if (context !== undefined) yield { type: 'context', usage: context }
+      // 先算尾段切片拿到本轮真实 prompt 规模，再报上下文占用：OMP 的
+      // get_state.contextUsage.tokens 是累计处理量，直接上报会把 UI 撑到 666K/262K。
       const after = await client.getUsage().catch(() => undefined)
+      let tail: BackendUsage | undefined
       if (after !== undefined) {
         const usage = deltaUsage(baseline, after)
         baseline = after
         // 尾段差值覆盖中止场景：被取消的轮次也能留下最后一段真实用量。
-        if (usage !== undefined && hasUsage(usage)) yield { type: 'usage', usage }
+        if (usage !== undefined && hasUsage(usage)) {
+          tail = usage
+          lastPressure = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+        }
       }
+      const rawContext = await client.getContextUsage().catch(() => undefined)
+      if (rawContext !== undefined) {
+        const context = rawContext.used > rawContext.size && rawContext.size > 0 && lastPressure > 0
+          ? { ...rawContext, used: lastPressure, percent: (lastPressure / rawContext.size) * 100 }
+          : rawContext
+        yield { type: 'context', usage: context }
+      }
+      if (tail !== undefined) yield { type: 'usage', usage: tail }
     }
   }
 

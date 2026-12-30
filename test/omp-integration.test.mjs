@@ -15,8 +15,10 @@ function createStubOmp ({
   initialModel,
   /** 与真实 omp 一致：set_model 只接受目录里的 provider/id，其余回 Model not found。 */
   rejectUnknownModel = false,
+  /** get_state.contextUsage.tokens：实测 OMP 回报累计处理量，可能远超窗口。 */
+  contextTokens,
 } = {}) {
-  const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0 }
+  const state = { model: initialModel ?? `${models[0].provider}/${models[0].id}`, thinking: 'low', sessionId: 'omp_stub', prompts: 0, setModelCalls: 0, inputCum: 0 }
 
   const send = write => message => write(`${JSON.stringify(message)}\n`)
 
@@ -48,10 +50,14 @@ function createStubOmp ({
           sessionFile: `/tmp/${state.sessionId}.json`,
           ...(slash > 0 ? { model: { provider: state.model.slice(0, slash), id: state.model.slice(slash + 1) } } : {}),
           thinkingLevel: state.thinking,
+          ...(contextTokens === undefined ? {} : { contextUsage: { tokens: contextTokens, contextWindow: 262144, percent: 100 } }),
         })
       }
+      case 'get_session_stats':
+        return respond({ tokens: { input: state.inputCum, output: 100, cacheRead: 0, cacheWrite: 0 } })
       case 'prompt': {
         state.prompts += 1
+        state.inputCum += 50000
         send(write)({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'hi' } })
         if (promptDelayMs > 0) await new Promise(resolve => setTimeout(resolve, promptDelayMs))
         send(write)({ type: 'agent_end', isTerminal: true })
@@ -156,8 +162,8 @@ test('an OMP prompt streams text and completes', async () => {
   await omp.createSession({ cwd: process.cwd(), model: 'laptop/qwen', thinking: 'low' })
   const events = []
   for await (const event of omp.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
-  assert.deepEqual(events.map(event => event.type), ['text-delta', 'complete'])
-  assert.equal(events.at(-1).stopReason, 'completed')
+  assert.deepEqual(events.map(event => event.type), ['text-delta', 'complete', 'usage'])
+  assert.equal(events.find(event => event.type === 'complete').stopReason, 'completed')
   await omp.dispose()
 })
 
@@ -301,4 +307,18 @@ test('models.yml thinking.levels fill the catalog when OMP omits thinking', asyn
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('cumulative OMP contextUsage is clamped to the last request slice pressure', async () => {
+  const agent = createStubOmp({ contextTokens: 666000 })
+  const provider = new OmpBackendProvider({ command: 'stub-omp', cwd: process.cwd(), spawn: agent.spawn })
+  await provider.createSession({ cwd: process.cwd(), model: 'laptop/qwen' })
+  const events = []
+  for await (const event of provider.prompt({ text: 'hi', signal: new AbortController().signal })) events.push(event)
+  const context = events.find(event => event.type === 'context')
+  assert.ok(context !== undefined)
+  assert.equal(context.usage.size, 262144)
+  assert.equal(context.usage.used, 50000)
+  assert.ok(context.usage.percent < 100)
+  await provider.dispose()
 })
