@@ -75,3 +75,17 @@ async function reopened(file) {
   await store.load()
   return store
 }
+
+test('concurrent updates to separate sessions do not lose newer snapshots', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-concurrent-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'sessions.json')
+  const store = new BackendSessionStore(file)
+  const ids = Array.from({ length: 40 }, (_, i) => 'id-' + i)
+  await Promise.all(ids.map(id => store.put(id, { id, backend: 'codex', model: 'm', planMode: false }, root)))
+  await Promise.all(ids.map((id, i) => i % 2 ? store.update(id, { model: id }) : store.remove(id)))
+  const next = new BackendSessionStore(file)
+  await next.load()
+  assert.equal(next.list().length, 20)
+  for (const row of next.list()) assert.equal(row.dshSessionId, row.model)
+})

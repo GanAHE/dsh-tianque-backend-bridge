@@ -273,11 +273,18 @@ export class BackendRegistry {
 export class BackendSessionStore {
   private records = new Map<string, BackendSessionRecord>()
   private loaded = false
+  private loading?: Promise<void>
+  private writes = Promise.resolve()
 
   constructor(private readonly filePath: string) {}
 
   async load(): Promise<void> {
     if (this.loaded) return
+    this.loading ??= this.readRecords().finally(() => { this.loading = undefined })
+    await this.loading
+  }
+
+  private async readRecords(): Promise<void> {
     let dirty = false
     try {
       const raw = await readFile(this.filePath, 'utf8')
@@ -400,7 +407,14 @@ export class BackendSessionStore {
     await this.flush()
   }
 
-  private async flush(): Promise<void> {
+  /** 串行落盘，避免较早的快照覆盖并发会话的新绑定。 */
+  private flush(): Promise<void> {
+    const write = this.writes.then(() => this.writeSnapshot())
+    this.writes = write.catch(() => undefined)
+    return write
+  }
+
+  private async writeSnapshot(): Promise<void> {
     await mkdir(dirname(this.filePath), { recursive: true })
     const temporary = join(dirname(this.filePath), `.${randomUUID()}.tmp`)
     const payload = JSON.stringify({ version: 2, records: [...this.records.values()] }, null, 2)
