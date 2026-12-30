@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BackendSessionCatalog } from '../lib/types/host/session-catalog.js'
+import { BackendSessionCatalog, findCodexSessionFile } from '../lib/types/host/session-catalog.js'
 import { BackendSessionStore } from '../lib/types/host/backend/registry.js'
 
 const SESSION_ID = '01a235c3-d897-72b4-a271-43ef169bc61a'
@@ -154,6 +154,28 @@ test('Codex delete removes the rollout file and its index row', async () => {
     const index = await readFile(join(root, 'session_index.jsonl'), 'utf8')
     assert.equal(index.includes(CODEX_ID), false)
     assert.equal((await catalog.list('codex')).sessions.length, 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+
+test('Codex catalog uses session_meta.id for forked rollouts, not the filename suffix', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-fork-'))
+  const day = join(root, 'sessions', '2026', '12', '22')
+  await mkdir(day, { recursive: true })
+  const parent = '01a29ba6-6747-7370-bf4c-d21052210b6c'
+  const child = '01a29e2a-aacc-7183-a13e-75af93a94ea7'
+  const file = join(day, `rollout-2026-12-22T22-32-06-${parent}_${child}.jsonl`)
+  await writeFile(file, JSON.stringify({ type: 'session_meta', payload: { id: parent, session_id: parent, cwd: 'D:\\Code\\Demo' } }) + '\n')
+  try {
+    const store = new BackendSessionStore(join(root, 'sessions.json'))
+    const catalog = new BackendSessionCatalog(store, { codexHomeDir: root })
+    const list = await catalog.list('codex')
+    assert.equal(list.sessions.length, 1)
+    assert.equal(list.sessions[0].backendSessionId, parent)
+    assert.equal(list.sessions[0].file, file)
+    assert.equal(await findCodexSessionFile(root, parent), file)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

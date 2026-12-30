@@ -358,6 +358,9 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
         cwd: options.cwd,
         stallTimeoutMs: options.stallTimeoutMs,
         contextWindow: model => options.contextWindows?.[model],
+        // Codex 数据目录：codex-acp 通过 CODEX_HOME 找 Codex 官方的会话/登录；不传的话
+        // 设置页填了自定义目录，实际仍读写 ~/.codex（官方会话记录/会话目录对不上）。
+        ...(options.homeDir === '' ? {} : { env: { ...process.env, CODEX_HOME: options.homeDir } }),
         configIds: { model: 'model', effort: 'reasoning_effort', mode: 'mode' },
         planOption: { id: 'collaboration_mode', plan: 'plan', build: 'default' },
         protocol: 'v2',
@@ -428,7 +431,7 @@ export async function apply(ctx: Context, config: ConfigInput): Promise<void> {
       id: 'codex',
       cacheKey: () => {
         const options = current().codex
-        return JSON.stringify([options.command, options.args, options.cwd])
+        return JSON.stringify([options.command, options.args, options.cwd, options.homeDir])
       },
       create: () => makeProvider('codex'),
     })

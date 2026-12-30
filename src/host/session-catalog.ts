@@ -281,20 +281,41 @@ async function codexRolloutFiles(root: string): Promise<string[]> {
 
 /** 按会话 id 找 rollout 文件（历史导入 / 删除都用它）。 */
 export async function findCodexSessionFile(root: string, sessionId: string): Promise<string | undefined> {
-  const files = await codexRolloutFiles(root)
-  return files.find(file => CODEX_ROLLOUT_ID.exec(file)?.[1] === sessionId)
+  return (await codexRollouts(root)).filter(row => row.id === sessionId).at(-1)?.file
 }
 
-/** 从会话头部取 cwd / 模型 / 首条真实用户消息（标题兜底）。 */
-function codexHeadInfo(lines: string[]): { cwd?: string; model?: string; title: string } {
+/** 文件名与线程 id 不一定相同。列表、导入和删除共享同一套解析规则。 */
+async function codexRollouts(root: string) {
+  const files = await codexRolloutFiles(root)
+  const rows: Array<{ file: string; id: string; mtime: number; head: ReturnType<typeof codexHeadInfo> }> = []
+  // 限制并行文件句柄，避免一次打开几千份历史。
+  for (let i = 0; i < files.length; i += 12) {
+    await Promise.all(files.slice(i, i + 12).map(async file => {
+      const info = await stat(file).catch(() => undefined)
+      if (!info?.isFile()) return
+      const head = codexHeadInfo(await readHeadLines(file, 64 * 1024).catch(() => []))
+      const id = head.id ?? CODEX_ROLLOUT_ID.exec(file)?.[1]
+      if (id) rows.push({ file, id, mtime: info.mtimeMs, head })
+    }))
+  }
+  return rows.sort((a, b) => a.mtime - b.mtime || a.file.localeCompare(b.file))
+}
+
+/** 从会话头部取 cwd / 模型 / 首条真实用户消息（标题兜底）+ 真实线程 id。 */
+function codexHeadInfo(lines: string[]): { id?: string; cwd?: string; model?: string; title: string } {
+  let id: string | undefined
   let cwd: string | undefined
   let model: string | undefined
   let title = ''
   for (const line of lines) {
     if (cwd === undefined && line.includes('"session_meta"')) {
       try {
-        const parsed = JSON.parse(line) as { payload?: { cwd?: string } }
+        const parsed = JSON.parse(line) as { payload?: { cwd?: string; id?: string; session_id?: string } }
         if (typeof parsed.payload?.cwd === 'string' && parsed.payload.cwd !== '') cwd = parsed.payload.cwd
+        // forked rollout 的文件名后缀不是真实线程 id；session_meta 的 `id` 才是。
+        // (`session_id` 是 fork 的根/父线程 id，会跟别条撞。)
+        const metaId = parsed.payload?.id ?? parsed.payload?.session_id
+        if (typeof metaId === 'string' && metaId !== '') id = metaId
       } catch {
         // 头部损坏时继续用后续记录。
       }
@@ -320,7 +341,16 @@ function codexHeadInfo(lines: string[]): { cwd?: string; model?: string; title: 
     }
     if (cwd !== undefined && model !== undefined && title !== '') break
   }
-  return { ...(cwd === undefined ? {} : { cwd }), ...(model === undefined ? {} : { model }), title }
+  return { ...(id === undefined ? {} : { id }), ...(cwd === undefined ? {} : { cwd }), ...(model === undefined ? {} : { model }), title }
+}
+
+/** rollout 文件头部 session_meta 里的真实线程 id（forks 的文件名后缀不可靠）。 */
+export async function readCodexRolloutSessionId(file: string): Promise<string | undefined> {
+  try {
+    return codexHeadInfo(await readHeadLines(file, 64 * 1024)).id
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -329,12 +359,7 @@ function codexHeadInfo(lines: string[]): { cwd?: string; model?: string; title: 
  */
 async function listCodexSessions(options: SessionCatalogOptions): Promise<ControlSessionList> {
   const root = options.codexHomeDir ?? defaultCodexHomeDir()
-  const files = await codexRolloutFiles(root)
-  const byId = new Map<string, string>()
-  for (const file of files) {
-    const id = CODEX_ROLLOUT_ID.exec(file)?.[1]
-    if (id !== undefined) byId.set(id, file)
-  }
+  const byId = new Map((await codexRollouts(root)).map(row => [row.id, row]))
   const index = new Map<string, CodexSessionIndexRow>()
   try {
     const text = await readFile(join(root, 'session_index.jsonl'), 'utf8')
@@ -356,23 +381,18 @@ async function listCodexSessions(options: SessionCatalogOptions): Promise<Contro
   }
   const sessions: ControlSessionEntry[] = []
   for (const id of ids) {
-    const file = byId.get(id)
+    const rollout = byId.get(id)
+    const file = rollout?.file
     const row = index.get(id)
     let cwd: string | undefined
     let model: string | undefined
     let title = typeof row?.thread_name === 'string' ? row.thread_name : ''
     let updatedAt = typeof row?.updated_at === 'string' ? row.updated_at : undefined
-    if (file !== undefined) {
-      try {
-        const head = codexHeadInfo(await readHeadLines(file, 64 * 1024))
-        cwd = head.cwd
-        model = head.model
-        if (title === '') title = head.title
-        // 文件 mtime 才是最近活动时间（索引可能滞后）。
-        updatedAt = (await stat(file)).mtime.toISOString()
-      } catch {
-        // 文件读失败仍列出条目。
-      }
+    if (rollout) {
+      cwd = rollout.head.cwd
+      model = rollout.head.model
+      if (title === '') title = rollout.head.title
+      updatedAt = new Date(rollout.mtime).toISOString()
     }
     sessions.push({
       backendSessionId: id,
