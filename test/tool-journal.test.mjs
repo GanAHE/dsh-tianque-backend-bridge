@@ -198,3 +198,18 @@ test('settlePending ignores other sessions', () => {
   journal.settlePending('session-1')
   assert.equal(session.appended.filter(entry => entry.type === 'tool/result').length, 1)
 })
+
+test('journal isolates identical tool IDs across sessions and retains more than 200 active calls', () => {
+  const sessions = { a: fakeSession(), b: fakeSession() }
+  const journal = new BackendToolJournal({ get: () => ({ get: id => sessions[id] }) })
+  for (let i = 0; i < 220; i++) {
+    for (const id of ['a', 'b']) journal.record(id, { type: 'tool-call', callId: String(i), name: 'exec', arguments: { id } }, context)
+  }
+  for (const id of ['a', 'b']) {
+    for (let i = 0; i < 220; i++) journal.record(id, { type: 'tool-result', callId: String(i), result: id }, context)
+    journal.settlePending(id)
+    const entries = sessions[id].appended
+    assert.equal(entries.length, 660)
+    assert.ok(entries.filter(e => e.type === 'tool/result').every(e => e.data.message.content[0].text === id))
+  }
+})

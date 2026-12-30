@@ -39,8 +39,8 @@ export interface ToolJournalContext {
 }
 
 export class BackendToolJournal {
-  /** callId → 已追加的 tool/call 事件序号，供 tool/result 关联。 */
-  private readonly calls = new Map<string, { sessionId: string; seq: number | undefined; turn: number; step: number; resultSeq?: number; resultMessage?: unknown }>()
+  /** 会话和 callId → 已追加的 tool/call 事件序号，供 tool/result 关联。 */
+  private readonly calls = new Map<string, { sessionId: string; callId: string; seq: number | undefined; turn: number; step: number; resultSeq?: number; resultMessage?: unknown }>()
   /** 已声明的子代理卡片：spawn/running 更新只声明一次，idle 时收尾。 */
   private readonly subagents = new Set<string>()
 
@@ -56,7 +56,9 @@ export class BackendToolJournal {
       const session = this.sessionOf(sessionId)
       if (session === undefined) return
       const boundary = this.boundaryOf(session)
+      const key = JSON.stringify([sessionId, event.callId])
       if (event.type === 'tool-call') {
+        if (this.calls.has(key)) return
         const argsText = argumentsText(event.arguments)
         // 会话格式要求 tool/call 之前必须有一条 assistant/message 用 tool-call 内容块声明它，
         // 且 name / arguments 与声明逐字节一致；声明失败就整条不写，绝不能留下无主的 tool/call。
@@ -71,14 +73,14 @@ export class BackendToolJournal {
         const seq = typeof appended === 'object' && appended !== null && typeof (appended as { seq?: unknown }).seq === 'number'
           ? (appended as { seq: number }).seq
           : undefined
-        if (this.calls.size > 200) this.calls.clear()
-        this.calls.set(event.callId, { sessionId, seq, turn: boundary.turn, step: boundary.step })
+        this.calls.set(key, { sessionId, callId: event.callId, seq, turn: boundary.turn, step: boundary.step })
         return
       }
       if (event.type === 'tool-update') {
         // 流式增量：只给已声明的工具卡写部分结果；无主增量直接忽略，不造孤儿卡片。
-        const partial = this.calls.get(event.callId)
+        const partial = this.calls.get(key)
         if (partial === undefined) return
+        if (event.result == null || event.result === '') return
         this.writeResult(session, partial, {
           turn: partial.turn,
           step: partial.step,
@@ -90,7 +92,7 @@ export class BackendToolJournal {
         })
         return
       }
-      let known = this.calls.get(event.callId)
+      let known = this.calls.get(key)
       if (known === undefined) {
         // 无主结果（宿主重载丢失映射等）：先补声明+tool/call，绝不写孤儿 result——
         // 会话格式校验会以「no advertised tool lifecycle」拒绝整份历史。
@@ -100,10 +102,11 @@ export class BackendToolJournal {
           name: 'backend-tool',
           arguments: {},
         }, context)
-        known = this.calls.get(event.callId)
+        known = this.calls.get(key)
         if (known === undefined) return
       }
-      this.calls.delete(event.callId)
+      this.calls.delete(key)
+      if (known.resultSeq !== undefined && !event.isError && (event.result == null || event.result === '')) return
       this.writeResult(session, known, {
         turn: known.turn,
         step: known.step,
@@ -129,9 +132,10 @@ export class BackendToolJournal {
     const pending = [...this.calls.entries()].filter(([, entry]) => entry.sessionId === sessionId)
     if (pending.length === 0) return
     const session = this.sessionOf(sessionId)
-    for (const [callId, entry] of pending) {
-      this.calls.delete(callId)
-      this.subagents.delete(callId)
+    for (const [key, entry] of pending) {
+      const { callId } = entry
+      this.calls.delete(key)
+      this.subagents.delete(key)
       if (session === undefined) continue
       this.writeResult(session, entry, {
         turn: entry.turn,
@@ -195,20 +199,21 @@ export class BackendToolJournal {
       const info = subagent as { subagentSessionId?: string; sessionId?: string; name?: string; title?: string; task?: string; description?: string; state?: { state?: string; stopReason?: string } }
       const id = info.subagentSessionId ?? info.sessionId
       if (id === undefined) return
+      const key = JSON.stringify([sessionId, id])
       const session = this.sessionOf(sessionId)
       if (session === undefined) return
       const boundary = this.boundaryOf(session)
       const state = info.state?.state
       if (state === 'idle' || state === 'completed' || state === 'failed') {
-        if (!this.subagents.has(id)) return
-        this.subagents.delete(id)
-        let known = this.calls.get(id)
+        if (!this.subagents.has(key)) return
+        this.subagents.delete(key)
+        let known = this.calls.get(key)
         if (known === undefined) {
           this.record(sessionId, { type: 'tool-call', callId: id, name: `subagent:${info.name ?? info.title ?? 'agent'}`, arguments: { task: info.task ?? '' } }, context)
-          known = this.calls.get(id)
+          known = this.calls.get(key)
           if (known === undefined) return
         }
-        this.calls.delete(id)
+        this.calls.delete(key)
         this.writeResult(session, known, {
           turn: known.turn,
           step: known.step,
@@ -220,8 +225,8 @@ export class BackendToolJournal {
         })
         return
       }
-      if (this.subagents.has(id)) return
-      this.subagents.add(id)
+      if (this.subagents.has(key)) return
+      this.subagents.add(key)
       this.record(sessionId, {
         type: 'tool-call',
         callId: id,
