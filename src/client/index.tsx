@@ -604,8 +604,8 @@ const buttonStyle: CSSProperties = {
 
 const dangerButtonStyle: CSSProperties = {
   ...buttonStyle,
-  border: '1px solid color-mix(in srgb, #e5484d 55%, transparent)',
-  color: '#e5484d',
+  border: '1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, transparent)',
+  color: 'var(--dsw-alias-state-error-primary)',
 }
 
 /** 卡片容器：取代纯分隔线的扁平布局——圆角、细边框、淡底，形成分组感。 */
@@ -693,13 +693,13 @@ const UI_CSS = `
 .tq-row:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 5%, transparent)}
 .tq-group{transition:background .12s ease}
 .tq-group:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary, #808080) 10%, transparent)}
-.tq-act{background:none;border:none;padding:2px 6px;border-radius:6px;font-size:11.5px;color:#7C9AFF;cursor:pointer}
-.tq-act:hover{background:color-mix(in srgb, #4D6BFE 12%, transparent)}
-.tq-act-active{background:color-mix(in srgb, #D946EF 16%, transparent);color:#E879F9}
-.tq-act-active:hover{background:color-mix(in srgb, #D946EF 20%, transparent)}
+.tq-act{background:none;border:none;padding:2px 6px;border-radius:6px;font-size:11.5px;color:var(--dsw-alias-link);cursor:pointer}
+.tq-act:hover{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent)}
+.tq-act-active{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);color:var(--dsw-alias-state-business-primary)}
+.tq-act-active:hover{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent)}
 .tq-act:disabled{opacity:.5;cursor:default}
-.tq-act-del{color:#e57373}
-.tq-act-del:hover{background:color-mix(in srgb, #e5484d 12%, transparent)}
+.tq-act-del{color:var(--dsw-alias-state-error-primary)}
+.tq-act-del:hover{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)}
 `
 
 /** 会话表格：表头/单元格/分组行的统一样式。 */
@@ -741,7 +741,7 @@ const badgeStyle: CSSProperties = {
   padding: '1px 7px',
   borderRadius: 8,
   background: 'color-mix(in srgb, #4D6BFE 14%, transparent)',
-  color: '#7C9AFF',
+  color: 'var(--dsw-alias-link)',
   fontSize: 11,
   whiteSpace: 'nowrap',
 }
@@ -1026,7 +1026,7 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           最新版本 <b style={{ color: 'var(--dsw-alias-label-primary, #222)' }}>{info?.latest ?? '—'}</b>
           {info?.updateAvailable === true ? (
-            <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11 }}>有新版本</span>
+            <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent)', color: 'var(--dsw-alias-state-success-primary)', fontSize: 11 }}>有新版本</span>
           ) : null}
         </span>
         {info?.packageName !== undefined ? (
@@ -1066,7 +1066,7 @@ function UpdateCard({ backend, control, onVersion }: { backend: 'omp' | 'opencod
       {output === '' ? null : (
         <pre style={{ margin: 0, padding: 10, maxHeight: 220, overflow: 'auto', borderRadius: 6, background: 'var(--dsw-alias-button-ghost-active-fill, transparent)', color: 'var(--dsw-alias-label-primary, inherit)', fontSize: 11, lineHeight: '16px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{output}</pre>
       )}
-      {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
+      {error === '' ? null : <div role="alert" style={{ color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 }}>{error}</div>}
     </section>
   )
 }
@@ -1371,8 +1371,8 @@ function SessionPanel({ backend, control, uiWorkspace, workspaces, sessions, mod
       {open ? (
         <div style={{ display: 'grid', gap: 8 }}>
           {/* 操作反馈放在列表上方：列表变长后不会藏在滚动底部。 */}
-          {error === '' ? null : <div role="alert" style={{ color: '#e5484d', fontSize: 12 }}>{error}</div>}
-          {notice === '' ? null : <div role="status" style={{ color: '#16a34a', fontSize: 12 }}>{notice}</div>}
+          {error === '' ? null : <div role="alert" style={{ color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 }}>{error}</div>}
+          {notice === '' ? null : <div role="status" style={{ color: 'var(--dsw-alias-state-success-primary)', fontSize: 12 }}>{notice}</div>}
           {list === undefined || list.sessions.length === 0 ? null : (
             <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #777)' }}>
               打开会把该会话最近的历史导入新的 DSH 会话，并沿用后端会话标题。
@@ -1606,7 +1606,7 @@ function ContextWindowsField({ value, onCommit }: {
         <button type="button" className="tq-act" disabled={draft === text} onClick={apply}>应用</button>
         {error === ''
           ? <span style={cardHintStyle}>ACP 不公布窗口时用它补压缩预算；留空表示不覆盖。</span>
-          : <span role="alert" style={{ fontSize: 11, color: '#e5484d' }}>{error}</span>}
+          : <span role="alert" style={{ fontSize: 11, color: 'var(--dsw-alias-state-error-primary)' }}>{error}</span>}
       </div>
     </div>
   )
@@ -1647,7 +1647,7 @@ function ConfigJsonField({ value, onCommit }: {
         />
         <button type="button" className="tq-act" onClick={() => { void commit() }}>应用</button>
       </div>
-      {localError === '' ? null : <span style={{ color: '#e5484d', fontSize: 11 }}>{localError}</span>}
+      {localError === '' ? null : <span style={{ color: 'var(--dsw-alias-state-error-primary)', fontSize: 11 }}>{localError}</span>}
     </div>
   )
 }
@@ -1748,9 +1748,9 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
                 title={detection.blockers.join('；') || (detection.cliPath ?? detection.desktopPath ?? '')}
                 style={{
                   padding: '2px 9px', borderRadius: 999, fontSize: 11, whiteSpace: 'nowrap',
-                  border: `1px solid ${detection.usable ? backendStyles.accent : 'color-mix(in srgb, #d97706 45%, transparent)'}`,
-                  color: detection.usable ? backendStyles.accent : '#d97706',
-                  background: detection.usable ? backendStyles.tint : 'color-mix(in srgb, #d97706 10%, transparent)',
+                  border: `1px solid ${detection.usable ? backendStyles.accent : 'color-mix(in srgb, var(--dsw-alias-state-warn-label) 45%, transparent)'}`,
+                  color: detection.usable ? backendStyles.accent : 'var(--dsw-alias-state-warn-label)',
+                  background: detection.usable ? backendStyles.tint : 'color-mix(in srgb, var(--dsw-alias-state-warn-label) 10%, transparent)',
                 }}
               >
                 {detection.installed
@@ -1769,7 +1769,7 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
         {detection === undefined ? null : (
           <div style={{ display: 'grid', gap: 6 }}>
             {detection.blockers.length === 0 ? null : (
-              <div role="alert" style={{ fontSize: 11.5, lineHeight: '17px', color: '#d97706' }}>
+              <div role="alert" style={{ fontSize: 11.5, lineHeight: '17px', color: 'var(--dsw-alias-state-warn-label)' }}>
                 {detection.blockers.map(blocker => <div key={blocker}>· {blocker}</div>)}
               </div>
             )}
@@ -1856,12 +1856,12 @@ function BackendTab({ backend, panel, control, settings, onPatch, detection, uiW
               拉起一次后端并读取模型目录，验证命令、登录与协议是否可用（不发送对话）。
             </span>
           ) : probeResult.ok ? (
-            <span role="status" style={{ fontSize: 12, color: '#16a34a' }}>
+            <span role="status" style={{ fontSize: 12, color: 'var(--dsw-alias-state-success-primary)' }}>
               连接正常 · {probeResult.detail ?? `发现 ${probeResult.models} 个模型`} · {probeResult.elapsedMs} ms
               {probeResult.detail === undefined && probeResult.models === 0 ? '（后端未公布模型，请检查登录或配置）' : ''}
             </span>
           ) : (
-            <span role="alert" style={{ fontSize: 12, color: '#e5484d' }}>连接失败：{probeResult.error ?? '未知原因'}</span>
+            <span role="alert" style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}>连接失败：{probeResult.error ?? '未知原因'}</span>
           )}
         </div>
         {isCodex ? (
@@ -2043,7 +2043,7 @@ export function ConfigSection({ panel, control, services }: {
       <section style={cardStyle}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 14, color: 'var(--dsw-alias-label-primary, #222)' }}>天阙后端桥接</strong>
-          <span style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 14%, transparent)', color: '#7C9AFF', fontSize: 11, fontWeight: 600 }}>v{PLUGIN_VERSION}</span>
+          <span style={{ padding: '1px 7px', borderRadius: 8, background: 'color-mix(in srgb, #4D6BFE 14%, transparent)', color: 'var(--dsw-alias-link)', fontSize: 11, fontWeight: 600 }}>v{PLUGIN_VERSION}</span>
           <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, flex: 'none' }}>
             {(['omp', 'opencode', 'codex'] as const).map(key => (
               <span
@@ -2096,7 +2096,7 @@ export function ConfigSection({ panel, control, services }: {
             <span style={statLabelStyle}>
                {BACKEND_LABELS[tab === 'opencode' ? 'opencode' : tab === 'codex' ? 'codex' : 'omp']} 当前版本
               {stats.updateAvailable === true ? (
-                <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, #16a34a 14%, transparent)', color: '#16a34a', fontSize: 11, fontWeight: 600, marginLeft: 6 }}>有新版本</span>
+                <span style={{ padding: '1px 6px', borderRadius: 8, background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent)', color: 'var(--dsw-alias-state-success-primary)', fontSize: 11, fontWeight: 600, marginLeft: 6 }}>有新版本</span>
               ) : null}
               {tab !== 'general' && !settings[tab].enabled ? (
                 <span style={{ marginLeft: 6, color: 'var(--dsw-alias-label-tertiary, #777)' }}>启用保存后重载插件生效</span>
@@ -2107,13 +2107,13 @@ export function ConfigSection({ panel, control, services }: {
       </section>
 
       {enabledBlockers.length === 0 ? null : (
-        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
+        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, var(--dsw-alias-state-warn-label) 40%, transparent)', background: 'color-mix(in srgb, var(--dsw-alias-state-warn-label) 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
           已启用后端存在阻塞项：{enabledBlockers.map(entry => `${BACKEND_LABELS[entry.id as BackendId]}（${entry.blockers.join('；')}）`).join('；')}。请先处理后再使用，否则对话会失败。
         </div>
       )}
 
       {conflicts.length === 0 ? null : (
-        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, #d97706 40%, transparent)', background: 'color-mix(in srgb, #d97706 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
+        <div role="alert" style={{ padding: '10px 12px', borderRadius: 7, border: '1px solid color-mix(in srgb, var(--dsw-alias-state-warn-label) 40%, transparent)', background: 'color-mix(in srgb, var(--dsw-alias-state-warn-label) 10%, transparent)', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary, inherit)' }}>
           检测到插件冲突：{conflicts.join('、')} 已被其他插件占用。请禁用冲突插件后重启，旧会话才能由本插件接管。
         </div>
       )}

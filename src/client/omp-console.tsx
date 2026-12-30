@@ -37,7 +37,7 @@ const ghostBtnStyle: CSSProperties = {
   borderRadius: 7, padding: '5px 12px', fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap',
 }
 const primaryBtnStyle: CSSProperties = {
-  border: 'none', background: PAL.accentStrong, color: '#FFFFFF',
+  border: 'none', background: PAL.accentStrong, color: 'var(--dsw-alias-label-on-color)',
   borderRadius: 7, padding: '5px 14px', fontSize: 12, cursor: 'pointer', fontWeight: 600, whiteSpace: 'nowrap',
 }
 const hintStyle: CSSProperties = { margin: '0 0 10px', fontSize: 11.5, color: PAL.text3, lineHeight: 1.5 }
@@ -277,7 +277,7 @@ function DiffModal(props: {
           <span style={{ flex: 1 }} />
           <button onClick={onClose} style={ghostBtnStyle}>取消</button>
           <button disabled={busy || applying || pending === 0} onClick={() => void apply()} style={{ ...primaryBtnStyle, opacity: busy || applying || pending === 0 ? 0.6 : 1 }}>
-            {applying ? <BusyLabel text="应用中…" color="#FFFFFF" /> : '确认应用'}
+            {applying ? <BusyLabel text="应用中…" color="var(--dsw-alias-label-on-color)" /> : '确认应用'}
           </button>
         </div>
       </div>
@@ -444,7 +444,7 @@ function ModelsTab(props: {
             </select>
             <input value={addModelId} onChange={event => setAddModelId(event.target.value)} placeholder="模型 id" style={{ ...inputStyle, width: 200 }} />
             <button onClick={() => void addModel()} disabled={busy || adding || addProvider === '' || addModelId.trim() === ''} style={{ ...primaryBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busy || adding ? 0.6 : 1 }}>
-              {adding ? <BusyLabel text="添加中…" color="#FFFFFF" /> : '添加'}
+              {adding ? <BusyLabel text="添加中…" color="var(--dsw-alias-label-on-color)" /> : '添加'}
             </button>
             <button onClick={() => setAddingOpen(false)} style={ghostBtnStyle}>取消</button>
           </div>
@@ -720,7 +720,7 @@ function ModelDetail(props: {
             {localError === '' ? null : <div role="alert" style={{ fontSize: 11.5, color: PAL.red }}>{localError}</div>}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <button onClick={() => void save()} disabled={busyHere} style={{ ...primaryBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busyHere ? 0.6 : 1 }}>
-                {saving ? <BusyLabel text="保存中…" color="#FFFFFF" /> : '保存字段'}
+                {saving ? <BusyLabel text="保存中…" color="var(--dsw-alias-label-on-color)" /> : '保存字段'}
               </button>
               <button onClick={() => void remove()} disabled={busyHere} style={{ ...ghostBtnStyle, borderColor: PAL.red, color: PAL.red, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busyHere ? 0.6 : 1 }}>
                 {removing ? <BusyLabel text="删除中…" color={PAL.red} /> : '删除模型'}

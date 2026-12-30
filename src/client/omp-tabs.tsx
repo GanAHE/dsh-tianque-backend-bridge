@@ -24,7 +24,7 @@ const ghostBtnStyle: CSSProperties = {
   borderRadius: 7, padding: '5px 12px', fontSize: 12, cursor: 'pointer',
 }
 const primaryBtnStyle: CSSProperties = {
-  border: 'none', background: PAL.accentStrong, color: '#FFFFFF',
+  border: 'none', background: PAL.accentStrong, color: 'var(--dsw-alias-label-on-color)',
   borderRadius: 7, padding: '5px 14px', fontSize: 12, cursor: 'pointer', fontWeight: 600,
 }
 
@@ -475,7 +475,7 @@ export function BackendTab(props: {
               disabled={busy || savingKey !== null || (apiKeyDraft[provider.id] ?? '').trim() === ''}
               onClick={() => void saveApiKey(provider.id)}
               style={{ ...primaryBtnStyle, display: 'inline-flex', alignItems: 'center', gap: 6, opacity: busy || savingKey !== null ? 0.6 : 1 }}
-            >{savingKey === provider.id ? <BusyLabel text="保存中…" color="#FFFFFF" /> : '保存'}</button>
+            >{savingKey === provider.id ? <BusyLabel text="保存中…" color="var(--dsw-alias-label-on-color)" /> : '保存'}</button>
           </SetRow>
           <div style={{ marginTop: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 7 }}>

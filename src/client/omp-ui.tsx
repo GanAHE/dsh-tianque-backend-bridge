@@ -6,28 +6,31 @@ export interface ControlPanel {
   request<T = unknown>(action: ControlRequest['action'], args?: ControlRequest['args'], timeoutMs?: number): Promise<T>
 }
 
-/** 方案 B v2 配色：集中定义，便于后续主题化或接入 DSH 变量。 */
+/**
+ * 配色全部走 DSH 主题变量（--dsw-alias-*），随 DSH 的亮色 / 暗色主题自动切换。
+ * 旧版这里写死了一套深色（#161719 一类），亮色主题下会显示成一块黑面板。
+ */
 export const PAL = {
-  bg: '#161719',
-  panel: '#1C1D21',
-  card: '#1F2024',
-  card2: '#26272C',
-  border: '#2C2E35',
-  border2: '#3A3D47',
-  text: '#E7E8EA',
-  text2: '#A7ABB4',
-  text3: '#6E727C',
-  accent: '#5B8DEF',
-  accentStrong: '#4176E6',
-  accentSoft: 'rgba(91,141,239,0.14)',
-  accentText: '#8FB3F5',
-  violet: '#9E8CFA',
-  green: '#46B880',
-  amber: '#E8A33D',
-  red: '#E5605F',
-  greenSoft: 'rgba(70,184,128,0.15)',
-  amberSoft: 'rgba(232,163,61,0.15)',
-  redSoft: 'rgba(229,96,95,0.15)',
+  bg: 'var(--dsw-alias-bg-base)',
+  panel: 'var(--dsw-alias-bg-layer-2)',
+  card: 'var(--dsw-alias-bg-layer-1)',
+  card2: 'var(--dsw-alias-bg-module-platform)',
+  border: 'var(--dsw-alias-border-l2)',
+  border2: 'var(--dsw-alias-border-l3)',
+  text: 'var(--dsw-alias-label-primary)',
+  text2: 'var(--dsw-alias-label-secondary)',
+  text3: 'var(--dsw-alias-label-tertiary)',
+  accent: 'var(--dsw-alias-state-business-primary)',
+  accentStrong: 'var(--dsw-alias-button-info-fill)',
+  accentSoft: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)',
+  accentText: 'var(--dsw-alias-state-business-primary)',
+  violet: 'var(--dsw-alias-state-done-primary)',
+  green: 'var(--dsw-alias-state-success-primary)',
+  amber: 'var(--dsw-alias-state-warn-primary)',
+  red: 'var(--dsw-alias-state-error-primary)',
+  greenSoft: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 15%, transparent)',
+  amberSoft: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 15%, transparent)',
+  redSoft: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 15%, transparent)',
 } as const
 
 function trimZero(value: number): string {
@@ -106,7 +109,7 @@ export function Segmented(props: {
             style={{
               border: 'none', borderRadius: 999, padding: '5px 13px', fontSize: 12, cursor: 'pointer',
               background: selected ? PAL.accentStrong : 'transparent',
-              color: selected ? '#FFFFFF' : PAL.text2,
+              color: selected ? 'var(--dsw-alias-label-on-color)' : PAL.text2,
               fontWeight: selected ? 600 : 400, whiteSpace: 'nowrap',
               boxShadow: selected ? '0 1px 5px rgba(65,118,230,.45)' : 'none',
               transition: 'background .12s, color .12s, box-shadow .12s',
