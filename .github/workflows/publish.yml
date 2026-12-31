@@ -39,5 +39,18 @@ jobs:
           echo "tag=$tag_version package=$pkg_version"
           [ "$tag_version" = "$pkg_version" ] || { echo "::error::tag 与 package.json 版本不一致" >&2; exit 1; }
 
+      - name: Check if version already published
+        id: check
+        run: |
+          pkg="$(node -p "require('./package.json').name")"
+          ver="$(node -p "require('./package.json').version")"
+          if npm view "${pkg}@${ver}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${pkg}@${ver} 已发布，跳过"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: npm publish
+        if: steps.check.outputs.published != 'true'
         run: npm publish
